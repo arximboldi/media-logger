@@ -110,6 +110,7 @@ pub(super) fn stylesheet() -> String {
             "{light_series}",
             SERIES_LIGHT
                 .iter()
+                .chain(&SHADES_LIGHT)
                 .enumerate()
                 .map(|(i, c)| {
                     format!(
@@ -129,6 +130,7 @@ pub(super) fn stylesheet() -> String {
             "{dark_series}",
             SERIES_DARK
                 .iter()
+                .chain(&SHADES_DARK)
                 .enumerate()
                 .map(|(i, c)| {
                     format!(

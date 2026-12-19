@@ -184,10 +184,29 @@ fn days_in(report: &Report) -> Vec<Date> {
 }
 
 fn players_in(report: &Report) -> Vec<String> {
-    let mut names: Vec<String> = report.spans.iter().map(|s| s.player.clone()).collect();
-    names.sort();
-    names.dedup();
-    names
+    by_time_played(
+        report
+            .spans
+            .iter()
+            .map(|s| (s.player.as_str(), secs_between(&s.start, &s.end).max(0))),
+    )
+}
+
+/// Players, the one that played longest first; ties by name, so a report
+/// always lists them in the same order.
+///
+/// The order is what assigns the colours, and it was the alphabet: three
+/// players with seconds between them took slots while one with fifteen
+/// hours fell past the eighth into grey. By time, the strongest and most
+/// separable colours go to what fills the page.
+fn by_time_played<'a>(spans: impl Iterator<Item = (&'a str, i64)>) -> Vec<String> {
+    let mut total: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
+    for (player, secs) in spans {
+        *total.entry(player).or_default() += secs;
+    }
+    let mut names: Vec<(&str, i64)> = total.into_iter().collect();
+    names.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    names.into_iter().map(|(p, _)| p.to_owned()).collect()
 }
 
 /// Collapses consecutive days that report the same anchor status.

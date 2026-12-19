@@ -8,13 +8,11 @@
 
 use super::*;
 
-/// Categorical slots, assigned per player in fixed order and never cycled.
+/// Categorical slots, assigned per player in fixed order.
 ///
 /// Eight, in the order the method documents, validated against both
 /// surfaces on the adjacent pairlist that bars take. Three was enough
-/// while a machine ran a music player, a video player and a browser; a
-/// ninth program is not a ninth hue, because there is no ninth hue that
-/// can be told from the other eight. It takes the neutral below.
+/// while a machine ran a music player, a video player and a browser.
 pub(super) const SERIES_LIGHT: [&str; 8] = [
     "#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#4a3aa7", "#e34948",
 ];
@@ -22,25 +20,52 @@ pub(super) const SERIES_DARK: [&str; 8] = [
     "#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767",
 ];
 
-/// What a ninth player is drawn in.
+/// Slots nine to sixteen: the same hues again, a shade apart -- darker on
+/// the light surface, lighter on the dark one.
 ///
-/// Achromatic on purpose. Cycling the hues would give two programs the
-/// same colour and say they were the same program, which is worse than a
-/// colour that says nothing: this one is legible as *not one of the
-/// eight*, and the legend, the table and the hover all still name it.
+/// A ninth player used to take a neutral grey instead, on the grounds that
+/// no ninth hue can be told from the eight. But a long window has a dozen
+/// players, and a quarter of a year of SMPlayer drawn in the grey of
+/// "something else" said less than a shade would. A shade is a composite
+/// encoding -- the hue says which family, the lightness which member --
+/// rather than a ninth hue pretending to be distinct.
+///
+/// Ordered so the earliest are the most separable: each in turn is the
+/// shade farthest, at its worst, from the eight and from the shades before
+/// it. The first clears the floors the eight are held to; by the sixteenth
+/// two shades sit as close as the eight's own closest pair. Players reach
+/// these slots in order of how long they played, so the close ones fall to
+/// the players with least on the page, and the legend, the table and the
+/// hover all still name every one.
+pub(super) const SHADES_LIGHT: [&str; 8] = [
+    "#860112", "#003671", "#690138", "#774f01", "#341b89", "#004f00", "#004d32", "#832d04",
+];
+pub(super) const SHADES_DARK: [&str; 8] = [
+    "#fdb0ac", "#6fadfd", "#ff77a5", "#e49e33", "#b9b4fe", "#77e170", "#60d4a3", "#fe946e",
+];
+
+/// How many players get a colour of their own before colours repeat.
+pub(super) const SLOTS: usize = SERIES_LIGHT.len() + SHADES_LIGHT.len();
+
+/// What a name not among the report's players is drawn in. Nothing asks
+/// for one today; if something does, grey says "unassigned" where a
+/// borrowed hue would say "this player".
 pub(super) const OTHER_LIGHT: &str = "#6d6a62";
 pub(super) const OTHER_DARK: &str = "#9a988f";
 
-/// The slot a player is drawn in, or `None` past the eighth.
+/// The slot a player is drawn in, from 1, or `None` for a name the report
+/// does not have.
 ///
 /// Position in the report's own player list, so the assignment is fixed
 /// for a given report rather than following whatever survived a filter.
+/// Past the sixteenth the slots repeat: by then a player has had less time
+/// on the page than fifteen others, and a repeated colour beside a name is
+/// still more legible than the grey of "none of these".
 pub(super) fn slot_of(players: &[String], player: &str) -> Option<usize> {
     players
         .iter()
         .position(|p| p == player)
-        .filter(|i| *i < SERIES_LIGHT.len())
-        .map(|i| i + 1)
+        .map(|i| i % SLOTS + 1)
 }
 
 /// The CSS variable naming a player's colour, in its strong or soft form.
@@ -284,24 +309,39 @@ mod tests {
         // colour a calendar day with it.
         assert_eq!(cubic(-0.0001), 0.0);
     }
-    /// Two programs must never be drawn in one colour. Cycling a short
-    /// palette does exactly that, and says they were the same program.
+    /// Every player is drawn in a colour. Past the eighth they took one
+    /// shared grey, and a long window has a dozen players: SMPlayer, with
+    /// fifteen hours, was grey beside players with seconds.
     #[test]
-    fn a_ninth_player_takes_the_neutral_rather_than_a_repeated_hue() {
-        let many: Vec<String> = (0..12).map(|i| format!("player{i}")).collect();
+    fn every_player_has_a_colour_and_sixteen_have_their_own() {
+        let many: Vec<String> = (0..20).map(|i| format!("player{i}")).collect();
         let used: Vec<String> = many.iter().map(|p| series_var(&many, p, false)).collect();
-        // The first eight each get their own slot, in order.
-        for (i, v) in used.iter().take(8).enumerate() {
+        for (i, v) in used.iter().take(SLOTS).enumerate() {
             assert_eq!(*v, format!("var(--series-{})", i + 1));
         }
-        // Everything past them shares one achromatic slot, which is a
-        // statement that they are not among the eight -- not a claim that
-        // they are each other.
-        for v in used.iter().skip(8) {
-            assert_eq!(*v, "var(--series-other)");
-        }
-        let distinct: std::collections::HashSet<_> = used.iter().take(8).collect();
-        assert_eq!(distinct.len(), 8, "the eight must not repeat");
+        let distinct: std::collections::HashSet<_> = used.iter().take(SLOTS).collect();
+        assert_eq!(distinct.len(), SLOTS, "the first sixteen must not repeat");
+        // Only then do they repeat, from the first.
+        assert_eq!(used[SLOTS], "var(--series-1)");
+        assert!(!used.iter().any(|v| v.contains("other")));
+        assert_eq!(series_var(&many, "nobody", false), "var(--series-other)");
+    }
+    /// Colours go by time played, not by name: the alphabet gave `app` and
+    /// `de`, with seconds each, slots that fifteen hours of SMPlayer missed.
+    #[test]
+    fn the_longest_played_get_the_first_colours() {
+        let spans = [
+            ("app", 3),
+            ("smplayer", 54_000),
+            ("de", 1),
+            ("firefox", 400_000),
+            ("smplayer", 600),
+            ("zz", 1),
+        ];
+        assert_eq!(
+            by_time_played(spans.into_iter()),
+            ["firefox", "smplayer", "app", "de", "zz"]
+        );
     }
     /// The soft tint is the same slot as the solid fill, or a bar's extent
     /// and its gain would belong to two different players.

@@ -1243,9 +1243,9 @@ hides its heading, which would otherwise stand over the next day's rows.
 
 #### The timeline
 
-Built to the dataviz method. **Eight categorical slots** assigned per player in
-fixed order and never cycled, in the order the method documents, validated by
-its own script against both surfaces. Quiet hours are a **recessive background
+Built to the dataviz method. **Eight categorical slots**, then eight shades of
+them, assigned per player in order of time played, in the order the method
+documents, validated by its own script against both surfaces. Quiet hours are a **recessive background
 annotation, not a series** — they are context, not a measured quantity — and
 their key is shown even when a single player needs no legend, since otherwise
 the shading cannot be decoded. Gridlines sit only on the labelled hours; an
@@ -1261,10 +1261,26 @@ pairlist that bars take, in both modes: worst adjacent CVD ΔE 9.1 light / 8.4
 dark against a ≥8 target, worst normal-vision ΔE 19.6 / 19.3 against a ≥15
 floor.
 
-**A ninth player is not a ninth hue.** There is no ninth hue that can be told
-from the other eight, so it takes an achromatic slot instead — legible as *not
-one of the eight*, where a repeated hue would be a false statement about
-identity. The legend, the table and the hover all still name it.
+**A ninth player is a shade, not a grey.** It used to take one shared
+achromatic slot, on the grounds that no ninth hue can be told from the eight.
+But players were ranked by name, and a quarter-year window has thirteen: `app`,
+`de` and `io`, with seconds each, held slots while SMPlayer's fifteen hours
+were drawn in the grey of "none of these". Players are now ranked by time
+played, so the eight hues go to what fills the page, and slots nine to sixteen
+are the same eight hues a shade apart — darker on the light surface, lighter on
+the dark one. A shade is a composite encoding (the hue names the family, the
+lightness the member), not a ninth hue passed off as distinct.
+
+The shades are ordered greedily, each the one farthest at its worst from the
+eight and the shades before it. Slot nine clears the floors (normal-vision ΔE
+23.4 light / 17.4 dark, CVD 12.9 / 13.6 against everything); by sixteen the
+closest pair involving a shade is 5.6 / 8.0 normal and 2.8 / 4.1 CVD, which is
+about where the eight's own all-pairs worst already sits (7.1 normal). Those
+slots belong to the players with the least on the page, and the legend, the
+table and the hover name every one. Past sixteen, colours repeat from the
+first. That is a false hint of identity, accepted as better than grey, and a
+window has never had that many players. The grey is kept only for a name that
+is not among the report's players at all.
 
 The eight do *not* clear the all-pairs floors, and nothing from this palette
 can: keeping the three the timeline already shipped, no fourth hue passes
