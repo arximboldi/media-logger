@@ -602,10 +602,13 @@ not the one the chain ends at: a wrong clock that did get to write leaves the
 chain ending at a time as wrong as itself. A `clock_wait` record then states
 the wait and how it ended; `gave_up` warns that what follows was logged by a
 clock never confirmed. Reports treat it as the end of a stretch of recording,
-so the wait shows as time with no record however short it was. A report
-whose window ends inside the wait still reads that line, though it is stamped
-after the window, because it is the only line that says the moment went
-unrecorded. Nothing seen playing before a wait carries past it, not even into
+so the wait shows as time with no record however short it was, from the
+moment it began. A report whose window ends inside the wait still reads that
+line, though it is stamped after the window and possibly in the next day's
+file, because it is the only line that says the moment went unrecorded. A
+line stamped after the window ends the reading only in a file that can follow
+the window's: an earlier day's file can hold one stamped later, written by a
+clock that was corrected while that file was still open. Nothing seen playing before a wait carries past it, not even into
 the opening state of a window that starts at the restart. Only startup is
 guarded: a running clock has already been set.
 

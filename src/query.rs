@@ -633,11 +633,14 @@ impl Coverage {
     /// Asleep is asked first: the beat before a suspend still nominally
     /// covers the first seconds of it, and of the two answers that moment
     /// has, asleep is the true one.
+    ///
+    /// A stretch of running ends where the next beat was due, or where a
+    /// wait for the clock began, and that moment is not in it: from then on
+    /// the daemon was not recording.
     pub fn at(&self, at: &Zoned) -> Standing {
-        let within = |spans: &[(Zoned, Zoned)]| spans.iter().any(|(a, b)| a <= at && at <= b);
-        if within(&self.asleep) {
+        if self.asleep.iter().any(|(a, b)| a <= at && at <= b) {
             Standing::Asleep
-        } else if within(&self.up) {
+        } else if self.up.iter().any(|(a, b)| a <= at && at < b) {
             Standing::Running
         } else {
             Standing::Unrecorded
@@ -1194,7 +1197,8 @@ fn forward(own: &[Stream], next: Option<&[Stream]>) -> Vec<Stream> {
 /// was doing as the window closed is the next beat's to say. On the way it
 /// passes the `clock_wait` the daemon writes just after its `daemon_start`,
 /// which says how long before both nothing was recorded -- which may be
-/// the moment asked about.
+/// the moment asked about. Into the next day's file if that is where they
+/// are: a wait that began before midnight ended after it.
 fn read_lines(
     host_root: &Path,
     window: &Window,
@@ -1212,9 +1216,15 @@ fn read_lines(
         let Ok(date) = date.parse::<Date>() else {
             continue;
         };
-        if date < lead_in || date > window.to.date() {
+        if date < lead_in {
             continue;
         }
+        // A file is named for the day its first line was written, so a line
+        // stamped past the window ends the reading only in a file that can
+        // follow the window. One from an earlier day can hold a line stamped
+        // later -- written under a clock that was wrong, and corrected while
+        // the file was still open -- and the window's own day comes after it.
+        let late = date >= window.to.date();
 
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
@@ -1229,7 +1239,7 @@ fn read_lines(
                 continue;
             };
             let ts = instant.to_zoned(tz.clone());
-            beyond |= ts > window.to;
+            beyond |= late && ts > window.to;
             let beat = record.kind == "heartbeat";
             lines.push((record, ts));
             if beyond && beat {
@@ -3196,6 +3206,130 @@ mod tests {
         let window = parse_when("2026-10-20T20:10:15..2026-10-20T20:20", &now()).unwrap();
         let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
         assert_eq!(report.at_start[0].1.playing().len(), 1);
+    }
+
+    /// A wait that began before midnight is written after it, in tomorrow's
+    /// file, and a report on today has to read that far to know that the
+    /// end of today went unrecorded.
+    #[test]
+    fn a_wait_ending_tomorrow_leaves_the_end_of_today_unrecorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let last = clock(23, 59, 40);
+        let restart = clock(0, 1, 20)
+            .checked_add(JiffSpan::new().days(1))
+            .unwrap();
+        let (mut log, _) = Log::resume(dir.path(), "h", &last).unwrap();
+        beating(&mut log, Some("Track"), clock(23, 58, 0), last);
+        drop(log);
+        let (mut log, _) = Log::resume(dir.path(), "h", &restart).unwrap();
+        log.append(
+            &Event::DaemonStart {
+                version: "test".into(),
+            },
+            &restart,
+        )
+        .unwrap();
+        log.append(
+            &Event::ClockWait {
+                read: "2025-01-01T00:00:00Z".into(),
+                last_record: "2026-10-20T23:59:40Z".into(),
+                waited_s: 90,
+                ended: crate::event::ClockWaitEnd::ClockPassed,
+            },
+            &restart,
+        )
+        .unwrap();
+        drop(log);
+        let hosts = ["h".to_owned()];
+        for when in [
+            "2026-10-20",
+            "2026-10-20T23:59:55",
+            "2026-10-20..2026-10-21",
+        ] {
+            let report = build(
+                dir.path(),
+                &hosts,
+                parse_when(when, &now()).unwrap(),
+                &Hearing::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                report.standing("h", &clock(23, 59, 55)),
+                Standing::Unrecorded,
+                "{when}"
+            );
+        }
+    }
+
+    /// The clock was reset on restart, then corrected at 22:00. The
+    /// preceding day's file ends with a rollover dated today at 22:00.
+    /// The 20:00 observation in today's file is still in the window.
+    #[test]
+    fn a_late_rollover_in_yesterdays_file_does_not_hide_todays_playback() {
+        let dir = tree(&[20], "Track");
+        let wrong = clock(1, 0, 0).checked_sub(JiffSpan::new().days(1)).unwrap();
+        let (mut log, _) = Log::resume(dir.path(), "h", &wrong).unwrap();
+        log.append(
+            &Event::DaemonStart {
+                version: "test".into(),
+            },
+            &wrong,
+        )
+        .unwrap();
+        beating(&mut log, None, clock(22, 0, 0), clock(22, 1, 0));
+        drop(log);
+        assert!(crate::log::verify(&dir.path().join("h")).unwrap().ok());
+        let report = build(
+            dir.path(),
+            &["h".to_owned()],
+            parse_when("2026-10-20T20:00:00", &now()).unwrap(),
+            &Hearing::default(),
+        )
+        .unwrap();
+        assert_eq!(report.standing("h", &clock(20, 0, 0)), Standing::Running);
+        assert_eq!(report.at_start[0].1.playing().len(), 1);
+    }
+
+    /// The same with a beat before the one asked about. The reading stopped
+    /// at the first heartbeat after any line stamped past the window, so the
+    /// late line in yesterday's file stopped it at 19:00.
+    #[test]
+    fn a_late_rollover_does_not_hide_the_second_heartbeat() {
+        let dir = tree(&[19, 20], "Track");
+        let wrong = clock(1, 0, 0).checked_sub(JiffSpan::new().days(1)).unwrap();
+        let (mut log, _) = Log::resume(dir.path(), "h", &wrong).unwrap();
+        log.append(
+            &Event::DaemonStart {
+                version: "test".into(),
+            },
+            &wrong,
+        )
+        .unwrap();
+        beating(&mut log, None, clock(22, 0, 0), clock(22, 1, 0));
+        drop(log);
+        assert!(crate::log::verify(&dir.path().join("h")).unwrap().ok());
+        let window = parse_when("2026-10-20T20:00:00", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
+        assert_eq!(report.standing("h", &clock(20, 0, 0)), Standing::Running);
+        assert_eq!(report.at_start[0].1.playing().len(), 1);
+    }
+
+    /// The wait begins at 20:10:30, and so does the time with no record: a
+    /// stretch of running does not hold the moment it ends.
+    #[test]
+    fn the_instant_a_clock_wait_begins_is_unrecorded() {
+        let dir = a_wait(None);
+        let report = build(
+            dir.path(),
+            &["h".to_owned()],
+            parse_when("2026-10-20T20:10:30", &now()).unwrap(),
+            &Hearing::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.standing("h", &clock(20, 10, 30)),
+            Standing::Unrecorded
+        );
     }
 
     /// A window too long to draw is refused, never drawn in part: the part
