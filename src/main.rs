@@ -651,6 +651,10 @@ impl SinkCache {
     }
 
     fn refresh(&mut self) -> Current {
+        self.refresh_with(audio::sample)
+    }
+
+    fn refresh_with(&mut self, sample: impl FnOnce() -> Result<audio::Sampled>) -> Current {
         let held = |me: &Self, previous| Current {
             sink: me.sink.clone(),
             streams: me.streams.clone(),
@@ -661,10 +665,15 @@ impl SinkCache {
             return held(self, None);
         }
         self.sampled = Some(Instant::now());
-        let sampled = match audio::sample() {
+        let sampled = match sample() {
             Ok(sampled) => sampled,
             Err(e) => {
                 eprintln!("media-logger: sampling audio failed: {e:#}");
+                // The sink and the streams are the last known, and say so
+                // by being unchanged. What feeds each meter is not carried
+                // over: a reading is only believed against the graph as it
+                // is now, and nothing is known of it.
+                self.meters.clear();
                 return held(self, None);
             }
         };
@@ -1152,6 +1161,30 @@ async fn beat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A meter's reading is believed only against the graph as it is now.
+    /// When the graph cannot be read, the last sample's word on what fed
+    /// each meter must not stand in for it.
+    #[test]
+    fn a_failed_sample_vouches_for_no_meter() {
+        let mut cache = SinkCache::new();
+        let fed = cache.refresh_with(|| {
+            Ok(audio::Sampled {
+                sink: None,
+                streams: Vec::new(),
+                meters: vec![audio::Metering {
+                    pid: 1,
+                    from: vec![90],
+                }],
+            })
+        });
+        assert_eq!(fed.meters.len(), 1);
+        cache.expire();
+        let failed = cache.refresh_with(|| anyhow::bail!("pw-dump is gone"));
+        assert!(failed.meters.is_empty());
+        // Nor does a cached answer bring it back.
+        assert!(cache.refresh().meters.is_empty());
+    }
 
     const MS: Duration = Duration::from_millis(1);
 
