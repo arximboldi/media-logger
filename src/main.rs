@@ -811,47 +811,84 @@ async fn run(root: PathBuf, host: String, heartbeat: Duration) -> Result<()> {
 /// Only at startup. A running clock is already set; the reset happens at
 /// boot, before anything has disciplined it.
 async fn wait_for_clock(log: &Log, started: &Zoned) -> Option<Event> {
-    let last = log.behind(started)?;
-    eprintln!(
-        "media-logger: the clock reads {started}, before the newest record ({last}); \
-         waiting for it to be set before logging"
-    );
-    let waiting = Instant::now();
-    let mut complained = false;
-    let ended = loop {
-        if log.behind(&Zoned::now()).is_none() {
-            break ClockWaitEnd::ClockPassed;
-        }
-        let asked = tokio::time::timeout(CLOCK_ASK, clock_synchronized()).await;
-        match asked.unwrap_or_else(|_| Err(anyhow::anyhow!("timedated did not answer"))) {
-            Ok(true) => break ClockWaitEnd::Synchronized,
-            Ok(false) => {}
-            // Once: the answer will not change every five seconds.
-            Err(e) if !complained => {
-                eprintln!("media-logger: could not ask whether the clock is synchronised: {e:#}");
-                complained = true;
-            }
-            Err(_) => {}
-        }
-        if waiting.elapsed() >= CLOCK_PATIENCE {
-            break ClockWaitEnd::GaveUp;
-        }
-        tokio::time::sleep(CLOCK_POLL).await;
+    let clock = ClockCheck {
+        now: Zoned::now,
+        ask: clock_synchronized,
+        patience: CLOCK_PATIENCE,
+        poll: CLOCK_POLL,
+        ask_limit: CLOCK_ASK,
     };
-    eprintln!(
-        "media-logger: {}, logging",
-        match ended {
-            ClockWaitEnd::ClockPassed => "the clock is past the newest record",
-            ClockWaitEnd::Synchronized => "the clock is synchronised",
-            ClockWaitEnd::GaveUp => "the clock was never confirmed",
-        }
-    );
-    Some(Event::ClockWait {
-        read: started.timestamp().strftime(UTC_MILLIS).to_string(),
-        last_record: last.strftime(UTC_MILLIS).to_string(),
-        waited_s: waiting.elapsed().as_secs(),
-        ended,
-    })
+    clock.wait(log, started).await
+}
+
+/// The wait's moving parts, apart so a test can drive each way out of it
+/// without a wrong clock or an hour to spare.
+struct ClockCheck<N, A> {
+    now: N,
+    ask: A,
+    patience: Duration,
+    poll: Duration,
+    ask_limit: Duration,
+}
+
+impl<N, A, F> ClockCheck<N, A>
+where
+    N: Fn() -> Zoned,
+    A: Fn() -> F,
+    F: std::future::Future<Output = Result<bool>>,
+{
+    async fn wait(&self, log: &Log, started: &Zoned) -> Option<Event> {
+        let last = log.behind(started)?;
+        eprintln!(
+            "media-logger: the clock reads {started}, before the newest record ({last}); \
+             waiting for it to be set before logging"
+        );
+        let waiting = Instant::now();
+        let deadline = waiting + self.patience;
+        // What is left of the patience, so no question and no pause can
+        // carry the wait past it.
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let mut complained = false;
+        let ended = loop {
+            if log.behind(&(self.now)()).is_none() {
+                break ClockWaitEnd::ClockPassed;
+            }
+            if left().is_zero() {
+                break ClockWaitEnd::GaveUp;
+            }
+            let asked = tokio::time::timeout(self.ask_limit.min(left()), (self.ask)()).await;
+            match asked.unwrap_or_else(|_| Err(anyhow::anyhow!("timedated did not answer"))) {
+                Ok(true) => break ClockWaitEnd::Synchronized,
+                Ok(false) => {}
+                // Once: the answer will not change every few seconds.
+                Err(e) if !complained => {
+                    eprintln!(
+                        "media-logger: could not ask whether the clock is synchronised: {e:#}"
+                    );
+                    complained = true;
+                }
+                Err(_) => {}
+            }
+            if left().is_zero() {
+                break ClockWaitEnd::GaveUp;
+            }
+            tokio::time::sleep(self.poll.min(left())).await;
+        };
+        eprintln!(
+            "media-logger: {}, logging",
+            match ended {
+                ClockWaitEnd::ClockPassed => "the clock is past the newest record",
+                ClockWaitEnd::Synchronized => "the clock is synchronised",
+                ClockWaitEnd::GaveUp => "the clock was never confirmed",
+            }
+        );
+        Some(Event::ClockWait {
+            read: started.timestamp().strftime(UTC_MILLIS).to_string(),
+            last_record: last.strftime(UTC_MILLIS).to_string(),
+            waited_s: waiting.elapsed().as_secs(),
+            ended,
+        })
+    }
 }
 
 /// Whether systemd reports the system clock synchronised to a time source.
@@ -1047,4 +1084,108 @@ async fn beat(
     log.beat(states, streams, sink, state, every, &now)
         .context("recording heartbeat")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// A tree whose newest record is an hour from now, and a clock that
+    /// reads now: behind it.
+    fn behind() -> (tempfile::TempDir, Log, Zoned) {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Zoned::now();
+        let ahead = now.checked_add(jiff::Span::new().hours(1)).unwrap();
+        let (mut log, _) = Log::resume(dir.path(), "h", &ahead).unwrap();
+        log.append(
+            &Event::DaemonStop {
+                reason: "test".to_owned(),
+            },
+            &ahead,
+        )
+        .unwrap();
+        (dir, log, now)
+    }
+
+    fn ended(event: Option<Event>) -> ClockWaitEnd {
+        match event {
+            Some(Event::ClockWait { ended, .. }) => ended,
+            _ => panic!("expected a clock_wait"),
+        }
+    }
+
+    fn check<N, A>(now: N, ask: A, patience: Duration) -> ClockCheck<N, A> {
+        ClockCheck {
+            now,
+            ask,
+            patience,
+            poll: 10 * MS,
+            ask_limit: 10 * MS,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clock_that_moves_past_the_newest_record_ends_the_wait() {
+        let (_dir, log, started) = behind();
+        let calls = std::cell::Cell::new(0);
+        let now = || {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 {
+                Zoned::now()
+            } else {
+                Zoned::now()
+                    .checked_add(jiff::Span::new().hours(2))
+                    .unwrap()
+            }
+        };
+        let wait = check(now, || async { Ok(false) }, Duration::from_secs(5));
+        assert_eq!(
+            ended(wait.wait(&log, &started).await),
+            ClockWaitEnd::ClockPassed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_synchronised_clock_ends_the_wait() {
+        let (_dir, log, started) = behind();
+        let wait = check(Zoned::now, || async { Ok(true) }, Duration::from_secs(5));
+        assert_eq!(
+            ended(wait.wait(&log, &started).await),
+            ClockWaitEnd::Synchronized
+        );
+    }
+
+    /// Neither way out, and a bus that never answers: the wait still ends
+    /// when its patience does, and not a poll or a question later.
+    #[tokio::test]
+    async fn the_wait_gives_up_on_time_even_if_nothing_answers() {
+        let (_dir, log, started) = behind();
+        let patience = 60 * MS;
+        let wait = ClockCheck {
+            // Long enough that a single ask or pause past the deadline
+            // would show, as it did before the two were capped by it.
+            poll: 2000 * MS,
+            ask_limit: 2000 * MS,
+            ..check(Zoned::now, std::future::pending::<Result<bool>>, patience)
+        };
+        let begun = Instant::now();
+        assert_eq!(ended(wait.wait(&log, &started).await), ClockWaitEnd::GaveUp);
+        assert!(
+            begun.elapsed() < patience + 500 * MS,
+            "overran by {:?}",
+            begun.elapsed() - patience
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clock_already_set_does_not_wait() {
+        let (_dir, log, _) = behind();
+        let later = Zoned::now()
+            .checked_add(jiff::Span::new().hours(2))
+            .unwrap();
+        let wait = check(Zoned::now, || async { Ok(false) }, Duration::from_secs(5));
+        assert!(wait.wait(&log, &later).await.is_none());
+    }
 }
