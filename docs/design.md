@@ -485,12 +485,27 @@ beat's fingerprint, so a stream falling silent ends a run.
 - **Unmeasured is not silent.** A stream's first beat comes before its meter
   has heard anything, and every stream logged before the daemon listened was
   never measured. Those carry no `sounding` at all.
+- **A reading is about the interval before its beat.** The meter can only
+  say what it has heard, so `sounding` at a beat covers the twenty seconds
+  that ended there. A report reads a stream's state at a beat from the
+  *next* beat's reading — inside a run of beats that is the run's own, at a
+  run's last beat it is the next line's, where the daemon ran on into it
+  with nothing between that ends watching. Read the other way, a stream
+  heard up to 20:00:20 and silent after was "playing" at 20:00:30. Where
+  there is no next word — the stream ended, or the daemon stopped — the
+  stream's own reading stands. A stream's first beat is measured this way
+  too. To have that next beat, a report reads past the end of its window to
+  the first heartbeat, not just the first line.
+- **Believed only against the graph as it is.** When `pw-dump` fails, the
+  last sink and streams are kept but not the last word on what feeds each
+  meter, so no reading is believed that beat.
 
 Reports count a stream only where it was heard to sound (`show --streams
 measured`, the default). One heard to be silent is never playback. One never
 measured is left out but totalled per program, and every format says how
-long each program held a stream open that the logger did not listen to, and
-that `--streams all` counts them — so leaving them out does not leave a
+long each program held a stream open that the logger did not listen to — a
+program seen at a single beat as "one sample", and, asked about a moment,
+which programs had one open then — and that `--streams all` counts them — so leaving them out does not leave a
 silence where an evening of Mixxx was.
 
 **1. Volume scale.** PipeWire's `channelVolumes` is *linear gain*; every UI

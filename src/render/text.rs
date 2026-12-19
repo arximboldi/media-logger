@@ -89,18 +89,32 @@ pub(super) fn record_note(report: &Report, quiet: &QuietHours) -> Result<Option<
         ));
     }
     if !report.unmeasured.is_empty() {
-        let each: Vec<String> = report
-            .unmeasured
-            .iter()
-            .map(|(program, secs)| format!("{program} {}", human_secs(*secs)))
-            .collect();
-        note.push(format!(
-            "Audio streams no player accounts for, and that the logger did not \
-             listen to, are left out: {}. An open stream is not proof of sound — \
-             a browser tab can hold one open in silence — and these were not \
-             measured; --streams all counts them.",
-            each.join(", ")
-        ));
+        let why = "An open stream is not proof of sound — a browser tab can hold one \
+                   open in silence — and the logger did not listen to these; \
+                   --streams all counts them.";
+        if report.window.instant {
+            let names: Vec<&str> = report.unmeasured.iter().map(|(p, _)| p.as_str()).collect();
+            note.push(format!(
+                "At {}, {} had an audio stream open that no player accounts for, \
+                 and it is left out. {why}",
+                hhmmss(&report.window.from),
+                names.join(", ")
+            ));
+        } else {
+            let each: Vec<String> = report
+                .unmeasured
+                .iter()
+                .map(|(program, secs)| match secs {
+                    0 => format!("{program} (one sample)"),
+                    _ => format!("{program} {}", human_secs(*secs)),
+                })
+                .collect();
+            note.push(format!(
+                "Audio streams no player accounts for, and that the logger did not \
+                 listen to, are left out: {}. {why}",
+                each.join(", ")
+            ));
+        }
     }
     Ok((!note.is_empty()).then(|| note.join(" ")))
 }

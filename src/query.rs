@@ -782,7 +782,22 @@ pub fn build(
             }
         }
     }
-    report.unmeasured.retain(|(_, secs)| *secs > 0);
+    // A moment has no seconds to total, and it is the question this log is
+    // asked most: a stream left out there is named, as open at that moment,
+    // on every host the logger was watching then.
+    if report.window.instant {
+        for (host, at) in &report.at_start {
+            if report.standing(host, &report.window.from) != Standing::Running {
+                continue;
+            }
+            for p in &at.unmeasured {
+                let program = p.track.title.clone().unwrap_or_default();
+                if !report.unmeasured.iter().any(|(q, _)| *q == program) {
+                    report.unmeasured.push((program, 0));
+                }
+            }
+        }
+    }
     report
         .unmeasured
         .sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -855,9 +870,6 @@ fn build_host(
 ) -> Result<HostReport> {
     let mut state = Snapshot::default();
     let mut records = Vec::new();
-    // Full beats carry a fingerprint that abbreviated ones refer back to.
-    let mut by_fingerprint: std::collections::HashMap<String, FullBeat> =
-        std::collections::HashMap::new();
     let mut timeline: Vec<(Zoned, Snapshot)> = Vec::new();
     let mut unheard: Vec<(Zoned, Snapshot)> = Vec::new();
     // Every moment the daemon is known to have been running.
@@ -899,7 +911,14 @@ fn build_host(
         })
         .collect();
 
-    for (record, ts) in lines {
+    // Each heartbeat as the beat it stands for, and the next one it runs
+    // on into: a meter's reading is about the interval that ended at its
+    // beat, so what a stream was doing after a beat is the next beat's to
+    // say.
+    let beats_read = beats_of(&lines);
+    let ahead = beats_ahead(&lines, &beats_read, &tz, period, gap);
+
+    for (i, (record, ts)) in lines.into_iter().enumerate() {
         // A line stamped after the window can still be *about* it: the
         // open run's heartbeat is rewritten in place, so while a session
         // is under way the one line standing for every beat since it
@@ -961,11 +980,30 @@ fn build_host(
             }
             at_start = Some(opening);
         }
+        // A run of beats is one reading, its own, until its last beat,
+        // which looks to the next line. So the moments inside a run take
+        // the run's reading, and the last -- and what is carried on from
+        // it -- the reading of the interval after.
+        let beat = beats_read[i].as_deref();
+        let next = ahead[i].and_then(|j| beats_read[j].as_deref());
+        let mut inside: Option<Snapshot> = None;
         if bears {
             if silent {
                 state.forget();
             }
-            apply(&record, &mut state, &mut by_fingerprint, hearing);
+            apply(&record, &mut state, beat.map(|b| (b, next)), hearing);
+            if let Some(beat) = beat {
+                if samples.len() > 1 || past {
+                    let mut own = state.clone();
+                    (own.players, own.unmeasured) = heard(&beat.players, &beat.streams, hearing);
+                    // A window that ends inside the run ends before its
+                    // last beat, so what is carried out of it is the run's.
+                    if past {
+                        state = own.clone();
+                    }
+                    inside = Some(own);
+                }
+            }
         }
 
         // The kernel's own figure for how long, laid against whichever
@@ -1009,7 +1047,12 @@ fn build_host(
         }
 
         if ts >= window.from || past {
-            for when in samples {
+            let last = samples.len().saturating_sub(1);
+            for (k, when) in samples.into_iter().enumerate() {
+                let state = match &inside {
+                    Some(own) if k < last => own,
+                    _ => &state,
+                };
                 if when >= window.from && when <= window.to {
                     if !state.unmeasured.is_empty() || unheard.last().is_some() {
                         unheard.push((
@@ -1060,6 +1103,84 @@ fn build_host(
     })
 }
 
+/// Each line's heartbeat, if it is one, resolved: an abbreviated beat
+/// refers back by fingerprint to the full one it repeats.
+fn beats_of(lines: &[(Record, Zoned)]) -> Vec<Option<std::rc::Rc<FullBeat>>> {
+    let mut by_fingerprint: std::collections::HashMap<String, std::rc::Rc<FullBeat>> =
+        std::collections::HashMap::new();
+    lines
+        .iter()
+        .map(|(record, _)| {
+            if record.kind != "heartbeat" {
+                return None;
+            }
+            if let Some(key) = record.data.get("unchanged").and_then(|v| v.as_str()) {
+                return by_fingerprint.get(key).cloned();
+            }
+            let full =
+                std::rc::Rc::new(serde_json::from_value::<FullBeat>(record.data.clone()).ok()?);
+            by_fingerprint.insert(full.state.clone(), full.clone());
+            Some(full)
+        })
+        .collect()
+}
+
+/// For each heartbeat, the next one, where the daemon ran on from one to
+/// the other: nothing between them that ends watching -- a stop, a start,
+/// a sleep, a wait -- and the next one's first beat due when it came.
+fn beats_ahead(
+    lines: &[(Record, Zoned)],
+    beats: &[Option<std::rc::Rc<FullBeat>>],
+    tz: &TimeZone,
+    period: Option<f64>,
+    gap: i64,
+) -> Vec<Option<usize>> {
+    let mut ahead = vec![None; lines.len()];
+    let mut next: Option<usize> = None;
+    for i in (0..lines.len()).rev() {
+        let (record, ts) = &lines[i];
+        if beats[i].is_some() {
+            ahead[i] = next.filter(|&j| {
+                let (later, at) = &lines[j];
+                sample_times(later, at, tz, period)
+                    .first()
+                    .is_some_and(|first| {
+                        (first - ts).total(jiff::Unit::Second).unwrap_or(f64::MAX) <= gap as f64
+                    })
+            });
+            next = Some(i);
+        } else if matches!(
+            record.kind.as_str(),
+            "daemon_start" | "daemon_stop" | "suspend" | "resume" | "clock_wait" | "chain_restart"
+        ) {
+            next = None;
+        }
+    }
+    ahead
+}
+
+/// A beat's streams, each with the reading of the interval after it: the
+/// next beat's, for the same stream.
+///
+/// Where the next beat has no word -- the stream had ended by then, or
+/// there is no next beat the daemon ran on into, or its meter had not yet
+/// heard anything -- the stream's own reading stands. It was sounding, or
+/// not, up to here; that is the most that is known of the moments after.
+fn forward(own: &[Stream], next: Option<&[Stream]>) -> Vec<Stream> {
+    own.iter()
+        .map(|s| {
+            let later = next.and_then(|next| {
+                next.iter()
+                    .find(|n| n.app == s.app && n.pid == s.pid && n.binary == s.binary)
+            });
+            Stream {
+                sounding: later.and_then(|n| n.sounding).or(s.sounding),
+                ..s.clone()
+            }
+        })
+        .collect()
+}
+
 /// Every line that bears on the window, in order, with the count of those
 /// whose timestamp could not be read.
 ///
@@ -1068,9 +1189,12 @@ fn build_host(
 /// longer than a day leaves the opening state genuinely unknown. And one
 /// line past the end, no more: the open run is rewritten in place, so the
 /// first line stamped after the window may be the one that describes it.
-/// And a `clock_wait` straight after that line: the daemon writes it just
-/// after its `daemon_start`, and it says how long before both nothing was
-/// recorded -- which may be the moment asked about.
+/// And on past it to the first heartbeat, if that line was not one: a
+/// meter's reading is about the interval before its beat, so what a stream
+/// was doing as the window closed is the next beat's to say. On the way it
+/// passes the `clock_wait` the daemon writes just after its `daemon_start`,
+/// which says how long before both nothing was recorded -- which may be
+/// the moment asked about.
 fn read_lines(
     host_root: &Path,
     window: &Window,
@@ -1105,14 +1229,12 @@ fn read_lines(
                 continue;
             };
             let ts = instant.to_zoned(tz.clone());
-            if beyond {
-                if record.kind == "clock_wait" {
-                    lines.push((record, ts));
-                }
+            beyond |= ts > window.to;
+            let beat = record.kind == "heartbeat";
+            lines.push((record, ts));
+            if beyond && beat {
                 break 'files;
             }
-            beyond = ts > window.to;
-            lines.push((record, ts));
         }
     }
     Ok((lines, unreadable))
@@ -1241,21 +1363,15 @@ fn sound_of(stream: &Stream, player: &PlayerState) -> bool {
 fn apply(
     record: &Record,
     state: &mut Snapshot,
-    by_fingerprint: &mut std::collections::HashMap<String, FullBeat>,
+    beat: Option<(&FullBeat, Option<&FullBeat>)>,
     hearing: &Hearing,
 ) {
     match record.kind.as_str() {
         "heartbeat" => {
-            if let Some(key) = record.data.get("unchanged").and_then(|v| v.as_str()) {
-                if let Some(full) = by_fingerprint.get(key) {
-                    (state.players, state.unmeasured) =
-                        heard(&full.players, &full.streams, hearing);
-                    state.sink = full.sink.clone();
-                }
-            } else if let Ok(full) = serde_json::from_value::<FullBeat>(record.data.clone()) {
-                by_fingerprint.insert(full.state.clone(), full.clone());
-                (state.players, state.unmeasured) = heard(&full.players, &full.streams, hearing);
-                state.sink = full.sink;
+            if let Some((full, next)) = beat {
+                let streams = forward(&full.streams, next.map(|n| n.streams.as_slice()));
+                (state.players, state.unmeasured) = heard(&full.players, &streams, hearing);
+                state.sink = full.sink.clone();
             }
         }
         "playback" => {
@@ -2114,6 +2230,153 @@ mod tests {
         let all = report(true);
         assert_eq!(titles(&all), ["Mixxx", "Zen"], "never the silent one");
         assert!(all.unmeasured.is_empty(), "nothing was left out");
+    }
+
+    /// A meter's reading is about the interval that ended at its beat, not
+    /// the one that begins there. Read as the state going forward, a stream
+    /// heard up to 20:00:20 and silent from then on was "playing" at
+    /// 20:00:30 -- the one interval its meter said was silent.
+    #[test]
+    fn a_reading_speaks_for_the_interval_before_its_beat() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |s: i8| {
+            clock(20, 0, 0)
+                .checked_add(JiffSpan::new().seconds(s as i64))
+                .unwrap()
+        };
+        let (mut log, _) = Log::resume(dir.path(), "h", &at(0)).unwrap();
+        let mixxx = |sounding| crate::event::Stream {
+            app: "Mixxx".to_owned(),
+            binary: Some("mixxx".to_owned()),
+            pid: Some(7),
+            media: None,
+            volume: None,
+            sounding,
+        };
+        // First seen at 20:00:00, so not yet measured; heard over the
+        // twenty seconds to 20:00:20; silent over each interval after.
+        for (s, sounding) in [
+            (0, None),
+            (20, Some(true)),
+            (40, Some(false)),
+            (60, Some(false)),
+        ] {
+            let streams = vec![mixxx(sounding)];
+            let state = fingerprint(&[], &streams, &None);
+            log.beat(
+                Vec::new(),
+                streams,
+                None,
+                state,
+                std::time::Duration::from_secs(20),
+                &at(s),
+            )
+            .unwrap();
+        }
+        let instant = |spec: &str| {
+            let window = parse_when(spec, &now()).unwrap();
+            build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap()
+        };
+        let playing = |r: &Report| r.at_start[0].1.playing().len();
+
+        assert_eq!(playing(&instant("2026-10-20T20:00:30")), 0, "silent");
+        assert!(instant("2026-10-20T20:00:30").unmeasured.is_empty());
+        // And the first interval, which its own beat could not measure, is
+        // measured by the next one.
+        assert_eq!(playing(&instant("2026-10-20T20:00:10")), 1, "heard");
+
+        let window = parse_when("2026-10-20T20:00..2026-10-20T20:02", &now()).unwrap();
+        let range = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
+        let spans: Vec<_> = range
+            .spans
+            .iter()
+            .map(|s| (s.start.clone(), s.end.clone()))
+            .collect();
+        // Opened where the sound began. A span ends at the last sample it
+        // is seen at, for a stream as for a track, so one interval of
+        // sound is a span of one sample; what matters is that none reaches
+        // into the silence after 20:00:20.
+        assert_eq!(spans, [(at(0), at(0))], "where it sounded, and no further");
+        assert!(range.unmeasured.is_empty(), "{:?}", range.unmeasured);
+    }
+
+    /// Inside a run of beats the reading is the run's own; it is only at
+    /// the run's last beat that the next line has the say.
+    #[test]
+    fn a_moment_inside_a_run_takes_the_run_s_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |s: i8| {
+            clock(20, 0, 0)
+                .checked_add(JiffSpan::new().seconds(s as i64))
+                .unwrap()
+        };
+        let (mut log, _) = Log::resume(dir.path(), "h", &at(0)).unwrap();
+        let mixxx = |sounding| crate::event::Stream {
+            app: "Mixxx".to_owned(),
+            binary: None,
+            pid: Some(7),
+            media: None,
+            volume: None,
+            sounding,
+        };
+        // One line for 20:00:00 to 20:00:40, all heard; silent after.
+        for (s, sounding) in [
+            (0, Some(true)),
+            (20, Some(true)),
+            (40, Some(true)),
+            (60, Some(false)),
+        ] {
+            let streams = vec![mixxx(sounding)];
+            let state = fingerprint(&[], &streams, &None);
+            log.beat(
+                Vec::new(),
+                streams,
+                None,
+                state,
+                std::time::Duration::from_secs(20),
+                &at(s),
+            )
+            .unwrap();
+        }
+        let window = parse_when("2026-10-20T20:00:30", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
+        assert_eq!(report.at_start[0].1.playing().len(), 1);
+        let window = parse_when("2026-10-20T20:00:50", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
+        assert_eq!(report.at_start[0].1.playing().len(), 0, "the next line's");
+    }
+
+    /// Asked about a moment, a report that leaves an unmeasured stream out
+    /// still says so. The omission was totalled in seconds, and a moment
+    /// has none, so "nothing playing" came with no word of the stream.
+    #[test]
+    fn a_moment_says_what_it_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::resume(dir.path(), "h", &clock(20, 0, 0)).unwrap();
+        let mut at = clock(20, 0, 0);
+        while at <= clock(20, 2, 0) {
+            log.beat(
+                Vec::new(),
+                vec![crate::event::Stream {
+                    app: "Mixxx".to_owned(),
+                    binary: None,
+                    pid: Some(7),
+                    media: None,
+                    volume: None,
+                    sounding: None,
+                }],
+                None,
+                "fp".to_owned(),
+                std::time::Duration::from_secs(20),
+                &at,
+            )
+            .unwrap();
+            at = at.checked_add(JiffSpan::new().seconds(20)).unwrap();
+        }
+        let window = parse_when("2026-10-20T20:01:10", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
+        assert!(report.at_start[0].1.playing().is_empty());
+        assert_eq!(report.unmeasured, [("Mixxx".to_owned(), 0)]);
     }
 
     /// A player and the process that makes its sound are not always one
