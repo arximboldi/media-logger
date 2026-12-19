@@ -1230,8 +1230,7 @@ fn sound_of(stream: &Stream, player: &PlayerState) -> bool {
             .flat_map(char::to_lowercase)
             .collect()
     };
-    let program = player.player.split('.').next().unwrap_or(&player.player);
-    let theirs = [Some(program), player.identity.as_deref()];
+    let theirs = [Some(program_of(&player.player)), player.identity.as_deref()];
     let ours = [Some(stream.app.as_str()), stream.binary.as_deref()];
     ours.into_iter().flatten().map(plain).any(|mine| {
         !mine.is_empty() && theirs.into_iter().flatten().any(|name| plain(name) == mine)
@@ -1306,6 +1305,40 @@ fn apply(
 /// is wrong.
 const ALIASES: &[(&str, &str)] = &[("telegram-desktop", "telegram")];
 
+/// Top-level domains a reverse-DNS player id begins with. Not every one:
+/// the ones ids are made of, so a program that merely has a dot in its
+/// name is not read backwards.
+const DOMAINS: &[&str] = &[
+    "app", "at", "be", "ca", "ch", "co", "com", "de", "dev", "es", "eu", "fi", "fm", "fr", "io",
+    "it", "me", "net", "nl", "org", "page", "se", "uk", "xyz",
+];
+
+/// The program in a bus name, as the bus spells it.
+///
+/// Less the token for one process -- `instance_1_181`, `instance7389`,
+/// `profile_f640…` -- which is the part after the program. And where what
+/// remains is a reverse-DNS id, as Flatpak and GApplication players use, the
+/// program is its last part: `org.gnome.Showtime` is Showtime, and reading
+/// it from the front named five different players `org`, `de`, `io`,
+/// `com` and `app`. An id is three parts or more, or two that begin with a
+/// domain.
+fn program_of(raw: &str) -> &str {
+    let token = |part: &str| {
+        let part = part.to_ascii_lowercase();
+        part.starts_with("instance") || part.starts_with("profile_")
+    };
+    let mut parts: Vec<&str> = raw.split('.').collect();
+    while parts.len() > 1 && parts.last().is_some_and(|p| token(p)) {
+        parts.pop();
+    }
+    let reverse = parts.len() >= 3 || (parts.len() == 2 && DOMAINS.contains(&parts[0]));
+    if reverse {
+        parts[parts.len() - 1]
+    } else {
+        parts[0]
+    }
+}
+
 /// A player's name as a report writes it: the program, in kebab-case.
 ///
 /// MPRIS lets a program own `org.mpris.MediaPlayer2.firefox.instance_1_181`,
@@ -1322,7 +1355,7 @@ const ALIASES: &[(&str, &str)] = &[("telegram-desktop", "telegram")];
 /// precedes it, or where a run of capitals is ending, so `VLC` stays whole
 /// and `TelegramDesktop` parts once.
 pub fn player_name(raw: &str) -> String {
-    let program = raw.split('.').next().unwrap_or(raw);
+    let program = program_of(raw);
     let chars: Vec<char> = program.chars().collect();
     let mut out = String::with_capacity(program.len() + 2);
     for (i, &c) in chars.iter().enumerate() {
@@ -2196,6 +2229,50 @@ mod tests {
         );
         // And the table has the last word, for the few it covers.
         assert_eq!(player_name("TelegramDesktop"), "telegram");
+    }
+
+    /// A Flatpak or GApplication player is on the bus by its reverse-DNS
+    /// id, where the program is the last part, not the first: reports had
+    /// players called `org`, `de`, `io`, `com` and `app`. And one program
+    /// under both spellings is one player.
+    #[test]
+    fn a_reverse_dns_name_is_its_last_part() {
+        assert_eq!(player_name("org.gnome.Showtime"), "showtime");
+        assert_eq!(player_name("de.wagnermartin.Plattenalbum"), "plattenalbum");
+        assert_eq!(player_name("io.bassi.Amberol"), "amberol");
+        assert_eq!(player_name("io.github.htkhiem.Euphonica"), "euphonica");
+        assert_eq!(player_name("app.rufin.rufin"), "rufin");
+        assert_eq!(player_name("com.norifm.nori.instance1860493"), "nori");
+        assert_eq!(player_name("nori.instance2329931"), "nori");
+        assert_eq!(
+            player_name("JellyfinDesktop.profile_f6406c7c59044a06b6e1fdbf0a03565c"),
+            "jellyfin-desktop"
+        );
+        assert_eq!(player_name("smplayer.instance889024"), "smplayer");
+    }
+
+    /// The program a stream is matched to its player by is the same one
+    /// the report names: matched by the first part, nori's own sound came
+    /// out a second time as a generic stream beside it.
+    #[test]
+    fn a_reverse_dns_player_accounts_for_its_stream() {
+        let nori = PlayerState {
+            player: "com.norifm.nori.instance1860493".to_owned(),
+            identity: None,
+            status: "Playing".to_owned(),
+            player_volume: None,
+            position_us: None,
+            track: Track::default(),
+        };
+        let stream = crate::event::Stream {
+            app: "nori".to_owned(),
+            binary: Some("nori".to_owned()),
+            pid: Some(1),
+            media: None,
+            volume: None,
+            sounding: Some(true),
+        };
+        assert!(sound_of(&stream, &nori));
     }
 
     /// Silence in the log means silence in the room only while the daemon
