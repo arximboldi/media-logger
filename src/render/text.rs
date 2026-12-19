@@ -88,6 +88,20 @@ pub(super) fn record_note(report: &Report, quiet: &QuietHours) -> Result<Option<
             report.ignored.join(", ")
         ));
     }
+    if !report.unmeasured.is_empty() {
+        let each: Vec<String> = report
+            .unmeasured
+            .iter()
+            .map(|(program, secs)| format!("{program} {}", human_secs(*secs)))
+            .collect();
+        note.push(format!(
+            "Audio streams no player accounts for, and that the logger did not \
+             listen to, are left out: {}. An open stream is not proof of sound — \
+             a browser tab can hold one open in silence — and these were not \
+             measured; --streams all counts them.",
+            each.join(", ")
+        ));
+    }
     Ok((!note.is_empty()).then(|| note.join(" ")))
 }
 

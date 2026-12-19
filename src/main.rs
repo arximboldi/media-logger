@@ -17,7 +17,7 @@ use zbus::Connection;
 
 use media_logger::event::{ClockWaitEnd, Event, Playing, Sink, SinkChange, Stream};
 use media_logger::log::Log;
-use media_logger::{anchor, audio, log, mpris, query, quiet, render, sleep};
+use media_logger::{anchor, audio, log, meter, mpris, query, quiet, render, sleep};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -161,7 +161,27 @@ enum Command {
             value_delimiter = ';'
         )]
         ignore_stream: Vec<String>,
+
+        /// Which streams no player accounts for count as sound.
+        ///
+        /// "measured" counts a stream only where the daemon listened to it
+        /// and heard something. A stream PipeWire calls running can be
+        /// sending silence -- a browser tab holds one open for as long as
+        /// it is open -- and every stream logged before the daemon
+        /// listened is unmeasured. Those are left out, and the report says
+        /// how long each program held one open. "all" counts them, as
+        /// reports did before.
+        #[arg(long, value_enum, default_value_t = Streams::Measured)]
+        streams: Streams,
     },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Streams {
+    /// Only streams heard to make sound.
+    Measured,
+    /// Also streams that were open but never listened to.
+    All,
 }
 
 fn main() -> Result<()> {
@@ -180,6 +200,7 @@ fn main() -> Result<()> {
             gain_scale,
             quiet_hours,
             ignore_stream,
+            streams,
         } => show(
             &cli.root,
             &reporting_hosts(&cli.root, &cli.host)?,
@@ -195,6 +216,7 @@ fn main() -> Result<()> {
             gain_scale,
             &quiet_hours,
             &ignore_stream,
+            streams,
         ),
         Command::Run { heartbeat } => {
             let host = cli
@@ -379,6 +401,7 @@ fn show(
     scale: render::GainScale,
     quiet_hours: &[String],
     ignore: &[String],
+    streams: Streams,
 ) -> Result<()> {
     let specs: Vec<String> = if !quiet_hours.is_empty() {
         quiet_hours.to_vec()
@@ -403,11 +426,14 @@ fn show(
     let window = query::parse_when(&spec, &Zoned::now())?;
     // An unset list arrives from the environment as one empty name, and an
     // empty name must not be read as every program.
-    let ignore: Vec<String> = ignore
-        .iter()
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .collect();
+    let hearing = query::Hearing {
+        ignore: ignore
+            .iter()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .collect(),
+        unmeasured: streams == Streams::All,
+    };
     // The footer and the report, side by side. One is hashing and
     // `openssl`, the other reading and arithmetic; neither needs anything
     // from the other, and a long report waited on each in turn.
@@ -416,7 +442,7 @@ fn show(
             let window = window.clone();
             move || query::integrity(root, hosts, &window)
         });
-        let report = query::build(root, hosts, window, &ignore);
+        let report = query::build(root, hosts, window, &hearing);
         (footer.join().expect("checking integrity panicked"), report)
     });
     let integrity = integrity?;
@@ -601,14 +627,16 @@ enum Wake {
 struct SinkCache {
     sampled: Option<Instant>,
     sink: Option<Sink>,
-    streams: Vec<Stream>,
+    streams: Vec<audio::Sending>,
+    meters: Vec<audio::Metering>,
 }
 
 /// What one refresh found: the sink now, the programs sending audio now,
 /// and the sink before, when it changed.
 struct Current {
     sink: Option<Sink>,
-    streams: Vec<Stream>,
+    streams: Vec<audio::Sending>,
+    meters: Vec<audio::Metering>,
     previous: Option<Sink>,
 }
 
@@ -618,6 +646,7 @@ impl SinkCache {
             sampled: None,
             sink: None,
             streams: Vec::new(),
+            meters: Vec::new(),
         }
     }
 
@@ -625,6 +654,7 @@ impl SinkCache {
         let held = |me: &Self, previous| Current {
             sink: me.sink.clone(),
             streams: me.streams.clone(),
+            meters: me.meters.clone(),
             previous,
         };
         if self.sampled.is_some_and(|at| at.elapsed() < SINK_CACHE) {
@@ -642,6 +672,7 @@ impl SinkCache {
         let previous = changed.then(|| self.sink.clone()).flatten();
         self.sink = sampled.sink;
         self.streams = sampled.streams;
+        self.meters = sampled.meters;
         held(self, previous)
     }
 
@@ -680,6 +711,7 @@ async fn run(root: PathBuf, host: String, heartbeat: Duration) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<Signal>(64);
     let mut players: HashMap<String, Player> = HashMap::new();
     let mut sinks = SinkCache::new();
+    let mut meters = meter::Meters::new();
 
     spawn_name_watcher(&conn, tx.clone()).await?;
     for bus_name in mpris::list_players(&conn).await? {
@@ -738,7 +770,16 @@ async fn run(root: PathBuf, host: String, heartbeat: Duration) -> Result<()> {
             // an interval later, so nothing after this line rests on what
             // was true before it.
             sinks.expire();
-            if let Err(e) = beat(&conn, &mut log, &players, &mut sinks, heartbeat).await {
+            if let Err(e) = beat(
+                &conn,
+                &mut log,
+                &players,
+                &mut sinks,
+                &mut meters,
+                heartbeat,
+            )
+            .await
+            {
                 eprintln!("media-logger: heartbeat failed: {e:#}");
             }
             ticks.reset();
@@ -757,7 +798,16 @@ async fn run(root: PathBuf, host: String, heartbeat: Duration) -> Result<()> {
                 }
             }
             Wake::Beat => {
-                if let Err(e) = beat(&conn, &mut log, &players, &mut sinks, heartbeat).await {
+                if let Err(e) = beat(
+                    &conn,
+                    &mut log,
+                    &players,
+                    &mut sinks,
+                    &mut meters,
+                    heartbeat,
+                )
+                .await
+                {
                     eprintln!("media-logger: heartbeat failed: {e:#}");
                 }
             }
@@ -1035,6 +1085,7 @@ async fn beat(
     log: &mut Log,
     players: &HashMap<String, Player>,
     sinks: &mut SinkCache,
+    meters: &mut meter::Meters,
     every: Duration,
 ) -> Result<()> {
     let mut states = Vec::new();
@@ -1049,6 +1100,7 @@ async fn beat(
     let Current {
         sink,
         streams,
+        meters: metering,
         previous,
     } = sinks.refresh();
     let now = Zoned::now();
@@ -1076,9 +1128,20 @@ async fn beat(
             owned.push(pid as i64);
         }
     }
-    let streams: Vec<Stream> = streams
+    let unclaimed: Vec<audio::Sending> = streams
         .into_iter()
-        .filter(|s| s.pid.is_none_or(|p| !owned.contains(&p)))
+        .filter(|s| s.stream.pid.is_none_or(|p| !owned.contains(&p)))
+        .collect();
+    // Listened to as well as seen: open is not sounding. Only these, since
+    // a player's own sound is the player's record.
+    let sounding = meters.listen(&unclaimed, &metering);
+    let streams: Vec<Stream> = unclaimed
+        .into_iter()
+        .zip(sounding)
+        .map(|(s, sounding)| Stream {
+            sounding,
+            ..s.stream
+        })
         .collect();
     let state = query::fingerprint(&states, &streams, &sink);
     log.beat(states, streams, sink, state, every, &now)

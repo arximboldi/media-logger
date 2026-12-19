@@ -678,6 +678,9 @@ impl Session {
                 pid: Some(4000 + (self.from.unsigned_abs() % 900) as i64),
                 media: Some(app.to_owned()),
                 volume: Some(1.0),
+                // As a daemon that listens records it: the demo's programs
+                // are playing, not merely open.
+                sounding: Some(true),
             }));
         }
         if self.cuts.is_empty() {

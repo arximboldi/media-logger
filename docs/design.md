@@ -60,7 +60,11 @@ communications activity for no evidentiary gain. Scope is deliberately limited
 to media playback as reported via MPRIS.
 
 **Any capture of audio samples.** Only metadata and numeric settings are stored.
-No audio is recorded, buffered, or analysed at any point.
+No audio is recorded or kept. One exception is read and let go: the samples of a
+stream no media player accounts for pass through the daemon's memory so it can
+log one bit, whether the stream made any sound since the beat before (see
+*Streams are listened to*). No sample, level or buffer outlives the beat, and
+nothing from a microphone is ever read.
 
 ## Architecture
 
@@ -188,7 +192,7 @@ opposing reading would pick at.
 | `type` | Emitted when | Key fields |
 | --- | --- | --- |
 | `playback` | Track, status, or volume changes | `player`, `status`, `track`, `player_volume`, `sink` |
-| `heartbeat` | Every 20s; a run of unchanged beats is one line, rewritten | `players[]` (empty when idle), `sink`, `state`, `beats`, `since`, `every_s` |
+| `heartbeat` | Every 20s; a run of unchanged beats is one line, rewritten | `players[]` (empty when idle), `streams[]` (each with `sounding` once measured), `sink`, `state`, `beats`, `since`, `every_s` |
 | `player_appeared` / `player_gone` | Bus name acquired / lost | `player`, `bus_name` |
 | `sink_changed` | A sample differs from the previous one | `sink`, `previous`. Timestamp is **detection** time, not occurrence — see below |
 | `daemon_start` / `daemon_stop` | Service lifecycle | `version`, `reason` |
@@ -443,6 +447,52 @@ player, so a short sound may be missed entirely and every stream-derived
 span has beat-width edges. For the question this log is built to answer —
 how loud, how late — that is enough.
 
+#### Streams are listened to
+
+Running is not sounding. PipeWire calls a stream running while its program
+keeps it open, and a browser tab holding an audio context open sends zeros
+for as long as the tab is open: a progress page on `ce3` was logged as ten
+hours of playback through a night, five of them in quiet hours, and of the
+33.7 hours of streams in the tree by December 29.5 were Zen's.
+
+So the daemon taps each stream no player accounts for — `pw-record` on the
+stream's node, the way a mixer's per-stream meter does — and keeps only the
+loudest sample since the last beat. Each beat writes `sounding` beside the
+stream: whether that peak reached -70 dBFS, far below anything audible and
+far above the exact zeros this is for. The bit, not the level, because a
+level that changes every beat would break every run of beats into lines,
+and because the sink's level is what says how loud. `sounding` is in the
+beat's fingerprint, so a stream falling silent ends a run.
+
+- **Continuous, not a glance.** The agreed shape had been a look of a
+  graph cycle or two each beat. A glance lands on the pause in a call or
+  the quiet bar of a track and logs a stream that sounded as one that did
+  not — the one error a log like this cannot make — and needed several
+  silent beats in a row before believing it. Listening across the whole
+  interval answers the question the beat asks: was there any sound since
+  the last one. The same samples pass through either way, and in either
+  none is kept.
+- **Full rate and both channels.** At a lower rate what sits above half of
+  it is filtered out, and one channel sums a signal in opposite phase to
+  nothing; both would log sound as silence.
+- **Never anything but its stream.** The meter is told never to fall back
+  to a default source and never to follow its stream elsewhere, and is
+  passive, so listening never keeps a stream's graph running. Each beat the
+  graph is asked what feeds it: a reading counts only if every link into
+  the meter comes from its stream's node, and a meter fed by anything else
+  is stopped. A meter whose target is gone links to nothing, which was
+  checked by pointing one at a serial that did not exist.
+- **Unmeasured is not silent.** A stream's first beat comes before its meter
+  has heard anything, and every stream logged before the daemon listened was
+  never measured. Those carry no `sounding` at all.
+
+Reports count a stream only where it was heard to sound (`show --streams
+measured`, the default). One heard to be silent is never playback. One never
+measured is left out but totalled per program, and every format says how
+long each program held a stream open that the logger did not listen to, and
+that `--streams all` counts them — so leaving them out does not leave a
+silence where an evening of Mixxx was.
+
 **1. Volume scale.** PipeWire's `channelVolumes` is *linear gain*; every UI
 displays a *cubic* scale. They agree only at unity, which is why the discrepancy
 is easy to miss — a slider at "50%" is `0.125` linear. Store the raw linear
@@ -694,6 +744,7 @@ requires a separate `verify` run to be trusted will be circulated without one.
 | `resume` is written ahead of whatever woke the daemon, and is followed at once by a fresh sample | Players and the audio graph all stir within a tenth of a second of waking. Each of those lines would otherwise be written, and later read, against the state from before the sleep. |
 | A span never reaches across a silence, in the report as well as the log | The logs already written cannot be corrected — closed days are stamped — so the reader has to refuse the inference too: state is forgotten after three missed beats, a span ends at its last sample, and a run stamped later than its samples could have lasted is read as its two ends and nothing between. |
 | A declared sleep counts as recorded; an undeclared one is a gap | A suspended machine plays nothing, so a sleep the log vouches for is its strongest silence, and a laptop that sleeps every night would otherwise never have a fully recorded day. A sleep nothing declares — every one before this was written — is indistinguishable from the daemon being stopped, and is treated as that. |
+| Streams no player accounts for are listened to, and reports count only those heard | Running is not sounding: a browser tab sending zeros was ten hours of a night's playback. The daemon meters each such stream continuously and logs one bit per beat; a report leaves out streams never measured, totals them, and says so. Continuous rather than the glance first agreed, because a glance logs a pause as silence, which is the error that cannot be made; no sample is kept either way. The meter never falls back to a default source and its feed is checked against the graph every beat. Unmeasured streams are hidden by default because they are all of the past and most of it was silence — and named in every report, so a real one is not lost without a word. |
 | Programs can be named whose streams a report leaves out; the log keeps them | An open stream and a sounding one are the same thing to the daemon, and Telegram held one open across 43 hours: a third of what `ce3`'s reports showed. Naming the program is the smaller of the two ways out — the other is reading the signal. It is applied where the log is read and nowhere else. The first version also stopped the daemon recording such a stream, and was undone before it ran: a hole chosen in advance cannot be unchosen, while a log that recorded everything under a report that states what it left out is the stronger document, and the same choice already made for the stream of a playing player. The price is that the log still shows when a chat client had a stream open, which "no private communications activity" would rather it did not. Empty by default, stated in every report that applies it, and left out as the log is read rather than filtered from what was built, so the opening state, the levels and the totals all agree. What the program plays as a player on the bus is untouched. |
 | A stream is folded into a playing player of the same name, in the report | The daemon drops a stream whose process owns a player on the bus. mpd and SMPlayer make their sound in a different process from the one on the bus, so their streams were logged as nobody's and each evening was reported twice. Matching on names is a guess, kept narrow — the stream's program or binary must *be* the player's bus name or identity — and applied only against a player that is playing, so a wrong match can merge two sounds but never hide one. Done in the report because the logs that have the duplicate cannot be changed, and the log keeping both is no loss. |
 | Position excluded from the beat fingerprint | It advances continuously, so including it would defeat abbreviation exactly while a track plays and lines are largest. |
@@ -1990,7 +2041,12 @@ Not legal advice.
 
 - **No audio is recorded.** Metadata and numeric settings only. This keeps the
   tool clear of §201 StGB, which would be a live concern for anything capturing
-  sound in a shared building.
+  sound in a shared building. The stream meter reads the computer's own
+  output — never a microphone — in memory, and writes one bit; nothing it
+  reads is stored. That output can carry other people's voices on a call, and
+  passing them through memory to decide "something was sounding" is not
+  putting them on a recording medium; it is the nearest this comes to the
+  line, and the reason the meter keeps nothing.
 - **The log is personal data about me** and a detailed record of my habits. It
   stays local; only hashes are transmitted. It should only be disclosed
   selectively — a single day's extract plus its anchor, not the archive.
@@ -2020,18 +2076,8 @@ Not legal advice.
    sink measured that does not mirror, and the reason is not understood. Worth
    re-checking on `ce2` under this lens, since the last reading from that
    machine is what produced a wrong rule.
-6. Whether naming programs is enough. A stream that is open is not a stream
-   that is sounding: Telegram held one in PipeWire's `running` state across
-   43 hours on `ce3` without playing anything, and the daemon, which can see
-   only the state, logged it as sound at every beat. For now such programs
-   are named and left out of reports (`--ignore-stream`). If the list starts to
-   grow, or has to name a program whose streams do matter, the other way is
-   to look at the signal, and its shape is agreed: not a meter, and not
-   continuous. Once a beat, and only for a stream no player accounts for,
-   attach for one or two graph cycles, see whether any sample is not zero,
-   and write that one bit beside the stream as a `silent` flag for a report
-   to act on. It reads samples and keeps none, which is as near as it can
-   stay to "no audio is recorded"; the bit rather than a level keeps it
-   clear of "no loudness measurement". A track's quiet passage can fall in
-   so short a look, so a report would want several silent beats in a row
-   before calling a stream idle.
+6. ~~Whether naming programs is enough.~~ Settled: it was not. A browser had
+   to be named to silence a tab, and naming it would also have dropped the
+   calls it carried. Streams are now listened to (*Streams are listened to*);
+   naming a program is still there for a stream that does sound and should
+   not be counted.

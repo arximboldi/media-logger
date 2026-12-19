@@ -35,6 +35,9 @@ pub(super) fn json(report: &Report, integrity: &Integrity, quiet: &QuietHours) -
         },
         "quiet_hours": quiet.describe(),
         "ignored_streams": report.ignored,
+        "unmeasured_streams": report.unmeasured.iter().map(|(program, secs)| serde_json::json!({
+            "program": program, "seconds": secs,
+        })).collect::<Vec<_>>(),
         "at_start": report.at_start.iter().map(|(host, at)| serde_json::json!({
             "host": host,
             "as_of": at.as_of,

@@ -158,9 +158,15 @@ labelled block rather than a grid of empty days. A window longer than about ten 
 refused rather than drawn in part.
 
 A program that is not a media player is still recorded while it has an audio stream
-running, which is how Mixxx or a game gets into the log. But the daemon sees that a
-stream is open, not that it is sounding, and a chat client can hold one open for days.
-`show --ignore-stream telegram` — repeatable, matched anywhere in the program's name
+running, which is how Mixxx or a game gets into the log. An open stream is not a
+sounding one — a browser tab can hold one open in silence for a whole night — so the
+daemon listens to each such stream and logs whether it made any sound since the last
+beat; no audio is kept. Reports count a stream only where it was heard. Streams logged
+before the daemon listened were never measured: they are left out, and the report says
+how long each program held one open; `show --streams all` counts them.
+
+A program can also be left out by name, for a stream that does sound but should not
+count: `show --ignore-stream telegram` — repeatable, matched anywhere in the program's name
 or binary, in any case — leaves a program's streams out of a report, which says so
 beside its integrity notes. Only the report changes: the log keeps every stream the
 daemon saw, so a name can come off the list again and its days come back. What the

@@ -29,6 +29,10 @@ pub struct Window {
 #[derive(Default, Clone)]
 pub struct Snapshot {
     pub players: Vec<PlayerState>,
+    /// Streams that would be among `players` if an open stream counted as
+    /// sound: running, unclaimed, and never measured. Held apart so a
+    /// report that leaves them out can still say how much it left out.
+    pub unmeasured: Vec<PlayerState>,
     pub sink: Option<Sink>,
     /// Timestamp of the record this came from; `None` when nothing preceded
     /// the window, which is itself worth showing rather than hiding.
@@ -36,6 +40,13 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Nothing is known to be playing any more: what was is from before a
+    /// stop, a sleep, a wait or a silence.
+    fn forget(&mut self) {
+        self.players.clear();
+        self.unmeasured.clear();
+    }
+
     pub fn playing(&self) -> Vec<&PlayerState> {
         self.players
             .iter()
@@ -248,6 +259,10 @@ pub struct Report {
     /// so that every format can say so: a document that omits something
     /// has to name what it omits.
     pub ignored: Vec<String>,
+    /// Streams left out because their sound was never measured: each
+    /// program, with the seconds of the window it held a stream open. The
+    /// same rule as `ignored`, for an omission the report made itself.
+    pub unmeasured: Vec<(String, i64)>,
 }
 
 impl Report {
@@ -403,10 +418,16 @@ pub fn fingerprint(players: &[PlayerState], streams: &[Stream], sink: &Option<Si
         .collect();
     // Identity only, as for a player: what is sending audio is the state,
     // and a stream's own volume moving would break a run of beats that are
-    // otherwise saying the same thing.
+    // otherwise saying the same thing. Whether it sounded is state, though:
+    // a run of beats stands for every one of them, so a stream falling
+    // silent has to end one.
     let heard: Vec<_> = streams
         .iter()
-        .map(|s| serde_json::json!({ "app": s.app, "pid": s.pid, "media": s.media }))
+        .map(|s| {
+            serde_json::json!({
+                "app": s.app, "pid": s.pid, "media": s.media, "sounding": s.sounding,
+            })
+        })
         .collect();
     let state = serde_json::json!({ "players": key, "streams": heard, "sink": sink });
     crate::log::hash_line(&state.to_string())[..16].to_owned()
@@ -694,17 +715,30 @@ fn merge_beats(
     out
 }
 
-/// Builds the report for one window, across every host given.
+/// Which of the streams no player accounts for a report counts as sound.
 ///
-/// `ignore` names programs whose streams are not to be heard: left out as
-/// the log is read, not filtered from what was built, so that the state a
-/// window opens in, the levels and the day's totals all agree that the
-/// stream was never there.
+/// Decided as the log is read, not filtered from what was built, so that
+/// the state a window opens in, the levels and the day's totals all agree
+/// about a stream that was left out.
+#[derive(Clone, Debug, Default)]
+pub struct Hearing {
+    /// Programs whose streams are not to be heard at all, as asked.
+    pub ignore: Vec<String>,
+    /// Whether a stream whose sound was never measured counts as sound.
+    ///
+    /// Not by default. An open stream is not proof of sound -- a browser
+    /// tab holds one open in silence for as long as it is open -- and
+    /// everything logged before the daemon measured streams is unmeasured.
+    /// Left out, it is still totalled, and the report says so.
+    pub unmeasured: bool,
+}
+
+/// Builds the report for one window, across every host given.
 pub fn build(
     logs_root: &Path,
     hosts: &[String],
     window: Window,
-    ignore: &[String],
+    hearing: &Hearing,
 ) -> Result<Report> {
     let span = dates(&window).len();
     if span > MAX_DAYS {
@@ -724,19 +758,34 @@ pub fn build(
         spans: Vec::new(),
         coverage: Vec::new(),
         unreadable: 0,
-        ignored: ignore.to_vec(),
+        ignored: hearing.ignore.clone(),
+        unmeasured: Vec::new(),
         window,
     };
 
     for host in hosts {
-        let one = build_host(&logs_root.join(host), host, &report.window, ignore)?;
+        let one = build_host(&logs_root.join(host), host, &report.window, hearing)?;
         report.at_start.push((host.clone(), one.at_start));
         report.coverage.push(one.coverage);
         report.records.extend(one.records);
         report.spans.extend(one.spans);
         report.levels.extend(one.levels);
         report.unreadable += one.unreadable;
+        for span in one.unmeasured {
+            let program = span.title.clone().unwrap_or_default();
+            let from = (&span.start).max(&report.window.from);
+            let to = (&span.end).min(&report.window.to);
+            let secs = (to - from).total(jiff::Unit::Second).unwrap_or(0.0) as i64;
+            match report.unmeasured.iter_mut().find(|(p, _)| *p == program) {
+                Some((_, total)) => *total += secs.max(0),
+                None => report.unmeasured.push((program, secs.max(0))),
+            }
+        }
     }
+    report.unmeasured.retain(|(_, secs)| *secs > 0);
+    report
+        .unmeasured
+        .sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 
     // Each span's own sustained level, so the calendar can be recomputed
     // from whichever spans a filter leaves behind.
@@ -785,6 +834,10 @@ pub fn build(
 
 struct HostReport {
     at_start: Snapshot,
+    /// Spans of the streams left out unmeasured, built the way the heard
+    /// ones are, so the time a report says it left out is the time it
+    /// would have shown.
+    unmeasured: Vec<Span>,
     coverage: Coverage,
     records: Vec<Record>,
     spans: Vec<Span>,
@@ -798,7 +851,7 @@ fn build_host(
     host_root: &Path,
     host: &str,
     window: &Window,
-    ignore: &[String],
+    hearing: &Hearing,
 ) -> Result<HostReport> {
     let mut state = Snapshot::default();
     let mut records = Vec::new();
@@ -806,6 +859,7 @@ fn build_host(
     let mut by_fingerprint: std::collections::HashMap<String, FullBeat> =
         std::collections::HashMap::new();
     let mut timeline: Vec<(Zoned, Snapshot)> = Vec::new();
+    let mut unheard: Vec<(Zoned, Snapshot)> = Vec::new();
     // Every moment the daemon is known to have been running.
     let mut beats: Vec<Zoned> = Vec::new();
     let mut asleep: Vec<(Zoned, Zoned)> = Vec::new();
@@ -902,16 +956,16 @@ fn build_host(
                     .iter()
                     .any(|(from, until)| until > before && *until <= ts && *from <= window.from)
                 {
-                    opening.players.clear();
+                    opening.forget();
                 }
             }
             at_start = Some(opening);
         }
         if bears {
             if silent {
-                state.players.clear();
+                state.forget();
             }
-            apply(&record, &mut state, &mut by_fingerprint, ignore);
+            apply(&record, &mut state, &mut by_fingerprint, hearing);
         }
 
         // The kernel's own figure for how long, laid against whichever
@@ -957,6 +1011,15 @@ fn build_host(
         if ts >= window.from || past {
             for when in samples {
                 if when >= window.from && when <= window.to {
+                    if !state.unmeasured.is_empty() || unheard.last().is_some() {
+                        unheard.push((
+                            when.clone(),
+                            Snapshot {
+                                players: state.unmeasured.clone(),
+                                ..Snapshot::default()
+                            },
+                        ));
+                    }
                     timeline.push((when, state.clone()));
                 }
             }
@@ -989,6 +1052,7 @@ fn build_host(
             asleep,
         },
         spans: spans_from(&timeline, host, gap),
+        unmeasured: spans_from(&unheard, host, gap),
         levels: levels_from(&timeline, host),
         at_start,
         records,
@@ -1094,15 +1158,24 @@ pub const GENERIC: &str = "generic";
 /// once more as a single four-hour block called "Music Player Daemon"
 /// laid over the top, doubling the day's total.
 ///
-/// And less any stream from a program the reader asked not to hear. The
-/// daemon cannot tell a stream that is open from one that is sounding, and
-/// a chat client that kept its audio device for two days went into the log
+/// And less any stream from a program the reader asked not to hear. A
+/// chat client that kept its audio device for two days went into the log
 /// as two days of sound. It is the reading that leaves it out, and only
 /// the reading: the log keeps what it saw, so the choice can be unmade.
-fn heard(players: &[PlayerState], streams: &[Stream], ignore: &[String]) -> Vec<PlayerState> {
+///
+/// And less any stream the daemon listened to and heard nothing from. A
+/// stream it never listened to -- every one logged before it did -- is
+/// neither: open, not known to be sounding. It goes in the second list,
+/// which joins the first only if the reader asked to count such streams.
+fn heard(
+    players: &[PlayerState],
+    streams: &[Stream],
+    hearing: &Hearing,
+) -> (Vec<PlayerState>, Vec<PlayerState>) {
     let mut out = players.to_vec();
+    let mut unmeasured = Vec::new();
     for s in streams {
-        if ignore.iter().any(|name| s.is_from(name)) {
+        if hearing.ignore.iter().any(|name| s.is_from(name)) {
             continue;
         }
         if players
@@ -1111,7 +1184,13 @@ fn heard(players: &[PlayerState], streams: &[Stream], ignore: &[String]) -> Vec<
         {
             continue;
         }
-        out.push(PlayerState {
+        let into = match s.sounding {
+            Some(true) => &mut out,
+            Some(false) => continue,
+            None if hearing.unmeasured => &mut out,
+            None => &mut unmeasured,
+        };
+        into.push(PlayerState {
             player: GENERIC.to_owned(),
             identity: Some(s.app.clone()),
             status: "Playing".to_owned(),
@@ -1128,7 +1207,7 @@ fn heard(players: &[PlayerState], streams: &[Stream], ignore: &[String]) -> Vec<
             },
         });
     }
-    out
+    (out, unmeasured)
 }
 
 /// Whether a stream is the sound of this player, going by what the two are
@@ -1164,18 +1243,19 @@ fn apply(
     record: &Record,
     state: &mut Snapshot,
     by_fingerprint: &mut std::collections::HashMap<String, FullBeat>,
-    ignore: &[String],
+    hearing: &Hearing,
 ) {
     match record.kind.as_str() {
         "heartbeat" => {
             if let Some(key) = record.data.get("unchanged").and_then(|v| v.as_str()) {
                 if let Some(full) = by_fingerprint.get(key) {
-                    state.players = heard(&full.players, &full.streams, ignore);
+                    (state.players, state.unmeasured) =
+                        heard(&full.players, &full.streams, hearing);
                     state.sink = full.sink.clone();
                 }
             } else if let Ok(full) = serde_json::from_value::<FullBeat>(record.data.clone()) {
                 by_fingerprint.insert(full.state.clone(), full.clone());
-                state.players = heard(&full.players, &full.streams, ignore);
+                (state.players, state.unmeasured) = heard(&full.players, &full.streams, hearing);
                 state.sink = full.sink;
             }
         }
@@ -1212,7 +1292,7 @@ fn apply(
         // followed by more of the same playing, not by a silence.
         // A clock_wait says nothing was watched for a while before it, so
         // what played then is not known to be playing still.
-        "daemon_stop" | "resume" | "clock_wait" => state.players.clear(),
+        "daemon_stop" | "resume" | "clock_wait" => state.forget(),
         _ => {}
     }
 }
@@ -1844,8 +1924,9 @@ mod tests {
             pid: Some(4321),
             media: Some("main out".to_owned()),
             volume: Some(0.5),
+            sounding: Some(true),
         }];
-        let merged = heard(&[], &streams, &[]);
+        let merged = heard(&[], &streams, &Hearing::default()).0;
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].player, GENERIC);
         assert_eq!(merged[0].track.title.as_deref(), Some("Mixxx"));
@@ -1866,6 +1947,7 @@ mod tests {
             pid: None,
             media: None,
             volume: None,
+            sounding: Some(true),
         }];
         let player = PlayerState {
             player: "mpd".to_owned(),
@@ -1875,7 +1957,7 @@ mod tests {
             position_us: None,
             track: Track::default(),
         };
-        let merged = heard(std::slice::from_ref(&player), &streams, &[]);
+        let merged = heard(std::slice::from_ref(&player), &streams, &Hearing::default()).0;
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].player, "mpd");
         assert_eq!(merged[1].player, GENERIC);
@@ -1900,6 +1982,7 @@ mod tests {
             pid: Some(7),
             media: Some("Playback Stream".to_owned()),
             volume: None,
+            sounding: Some(true),
         };
         let mut at = clock(1, 0, 0);
         while at <= clock(1, 10, 0) {
@@ -1916,7 +1999,11 @@ mod tests {
         }
         let report = |ignore: &[String]| {
             let window = parse_when("2026-10-20", &now()).unwrap();
-            build(dir.path(), &["h".to_owned()], window, ignore).unwrap()
+            let hearing = Hearing {
+                ignore: ignore.to_vec(),
+                ..Hearing::default()
+            };
+            build(dir.path(), &["h".to_owned()], window, &hearing).unwrap()
         };
         let titles = |r: &Report| -> Vec<String> {
             r.spans.iter().filter_map(|s| s.title.clone()).collect()
@@ -1934,6 +2021,68 @@ mod tests {
         assert_eq!(titles(&report(&[String::new()])).len(), 2);
     }
 
+    /// An open stream is not sound. A browser tab held one open from one in
+    /// the morning to half past eleven, sending zeros, and the report drew
+    /// ten hours of playback -- five of them in quiet hours.
+    ///
+    /// So a stream counts only where the daemon listened and heard it. One
+    /// it heard nothing from is not playback, whatever the reader asks. One
+    /// it never listened to -- every stream logged before it listened at
+    /// all -- is left out unless asked for, and totalled, so the report can
+    /// say what it left out rather than leave a silence where a program was.
+    #[test]
+    fn a_stream_counts_only_where_it_was_heard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::resume(dir.path(), "h", &clock(1, 0, 0)).unwrap();
+        let open = |app: &str, sounding| crate::event::Stream {
+            app: app.to_owned(),
+            binary: Some(app.to_lowercase()),
+            pid: Some(7),
+            media: None,
+            volume: None,
+            sounding,
+        };
+        let mut at = clock(1, 0, 0);
+        while at <= clock(1, 10, 0) {
+            log.beat(
+                Vec::new(),
+                vec![
+                    open("Mixxx", Some(true)),
+                    open("Tab", Some(false)),
+                    open("Zen", None),
+                ],
+                None,
+                "fp".to_owned(),
+                std::time::Duration::from_secs(20),
+                &at,
+            )
+            .unwrap();
+            at = at.checked_add(JiffSpan::new().seconds(20)).unwrap();
+        }
+        let report = |unmeasured| {
+            let window = parse_when("2026-10-20", &now()).unwrap();
+            let hearing = Hearing {
+                unmeasured,
+                ..Hearing::default()
+            };
+            build(dir.path(), &["h".to_owned()], window, &hearing).unwrap()
+        };
+        let titles = |r: &Report| -> Vec<String> {
+            r.spans.iter().filter_map(|s| s.title.clone()).collect()
+        };
+
+        let measured = report(false);
+        assert_eq!(titles(&measured), ["Mixxx"]);
+        assert_eq!(measured.unmeasured.len(), 1, "{:?}", measured.unmeasured);
+        let (program, secs) = &measured.unmeasured[0];
+        assert_eq!(program, "Zen");
+        assert!((590..=630).contains(secs), "ten minutes open: {secs}s");
+
+        let all = report(true);
+        assert_eq!(titles(&all), ["Mixxx", "Zen"], "never the silent one");
+        assert!(all.unmeasured.is_empty(), "nothing was left out");
+    }
+
     /// A player and the process that makes its sound are not always one
     /// process, and a stream the bus could not tie to its player must not
     /// be heard as a second thing playing.
@@ -1945,6 +2094,7 @@ mod tests {
             pid: Some(2217),
             media: None,
             volume: None,
+            sounding: Some(true),
         };
         let player = |name: &str, identity: &str, status: &str| PlayerState {
             player: name.to_owned(),
@@ -1957,19 +2107,24 @@ mod tests {
         // mpd plays; mpdris2-rs is who the bus knows.
         let mpd = [stream("Music Player Daemon", "mpd")];
         let bridged = [player("mpd", "Music Player Daemon (mpdris2-rs)", "Playing")];
-        assert_eq!(heard(&bridged, &mpd, &[]).len(), 1);
+        assert_eq!(heard(&bridged, &mpd, &Hearing::default()).0.len(), 1);
         // SMPlayer is on the bus; the mpv it starts does the playing.
         let front = [player("smplayer", "SMPlayer", "Playing")];
-        assert_eq!(heard(&front, &[stream("SMPlayer", "mpv")], &[]).len(), 1);
+        assert_eq!(
+            heard(&front, &[stream("SMPlayer", "mpv")], &Hearing::default())
+                .0
+                .len(),
+            1
+        );
 
         // A player that says it is paused does not account for a stream
         // that is running: that is a sound nothing else on the page
         // explains, and it stays.
         let paused = [player("mpd", "Music Player Daemon (mpdris2-rs)", "Paused")];
-        assert_eq!(heard(&paused, &mpd, &[]).len(), 2);
+        assert_eq!(heard(&paused, &mpd, &Hearing::default()).0.len(), 2);
         // And a player accounts only for its own.
         let other = [player("firefox.instance_1_181", "Mozilla zen", "Playing")];
-        assert_eq!(heard(&other, &mpd, &[]).len(), 2);
+        assert_eq!(heard(&other, &mpd, &Hearing::default()).0.len(), 2);
     }
 
     /// The open run's heartbeat is rewritten in place, so while a session
@@ -2004,7 +2159,7 @@ mod tests {
         .unwrap();
 
         let window = parse_when("2026-10-20T20:30", &now()).unwrap();
-        let report = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
 
         assert_eq!(
             report.at_start[0].1.playing().len(),
@@ -2052,7 +2207,7 @@ mod tests {
         // Six beats in the evening: the rest of the day is unrecorded.
         let dir = tree(&[18, 19, 20, 21, 22, 23], "Track");
         let window = parse_when("2026-10-20", &now()).unwrap();
-        let report = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
         let days = days(&report, &crate::quiet::QuietHours::default()).unwrap();
 
         assert_eq!(days.len(), 1);
@@ -2096,7 +2251,7 @@ mod tests {
     fn records_with_offset_timestamps_are_read() {
         let dir = tree(&[21, 22, 23], "Track");
         let window = parse_when("2026-10-20", &now()).unwrap();
-        let report = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
 
         assert_eq!(report.unreadable, 0, "no record should be unreadable");
         assert!(!report.spans.is_empty(), "playback must be detected");
@@ -2130,7 +2285,7 @@ mod tests {
 
     fn day_report(dir: &tempfile::TempDir) -> Report {
         let window = parse_when("2026-10-20", &now()).unwrap();
-        build(dir.path(), &["h".to_owned()], window, &[]).unwrap()
+        build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap()
     }
 
     #[test]
@@ -2314,7 +2469,7 @@ mod tests {
         let at = |when: &str| {
             let window = parse_when(when, &now()).unwrap();
             move |dir: &tempfile::TempDir| {
-                build(dir.path(), &["h".to_owned()], window, &[]).unwrap()
+                build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap()
             }
         };
         let speaker = |name: &str| Sink {
@@ -2514,12 +2669,12 @@ mod tests {
     fn opening_state_precedes_the_window() {
         let dir = tree(&[9, 15, 20], "Track");
         let window = parse_when("2026-10-20T16:00", &now()).unwrap();
-        let instant = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
+        let instant = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
         // An instant sees everything up to and including itself.
         assert!(instant.at_start[0].1.as_of.is_some());
 
         let window = parse_when("2026-10-20", &now()).unwrap();
-        let day = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
+        let day = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
         // Nothing precedes the day, so the opening state is empty rather
         // than borrowed from 09:00.
         assert!(
@@ -2624,7 +2779,7 @@ mod tests {
         let t = clock;
         let dir = a_wait(Some("Track"));
         let window = parse_when("2026-10-20", &now()).unwrap();
-        let report = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
         let coverage = &report.coverage[0];
         assert!(!coverage.covers(&t(20, 11, 30)), "the wait is unrecorded");
         assert!(!coverage.covers(&t(20, 10, 45)), "all of it");
@@ -2655,13 +2810,13 @@ mod tests {
         let dir = a_wait(Some("Track"));
         let hosts = ["h".to_owned()];
         let inside = parse_when("2026-10-20T20:10:45", &now()).unwrap();
-        let report = build(dir.path(), &hosts, inside, &[]).unwrap();
+        let report = build(dir.path(), &hosts, inside, &Hearing::default()).unwrap();
         assert_eq!(
             report.standing("h", &clock(20, 10, 45)),
             Standing::Unrecorded
         );
         let before = parse_when("2026-10-20T20:10:15", &now()).unwrap();
-        let report = build(dir.path(), &hosts, before, &[]).unwrap();
+        let report = build(dir.path(), &hosts, before, &Hearing::default()).unwrap();
         assert_eq!(report.standing("h", &clock(20, 10, 15)), Standing::Running);
         assert_eq!(report.at_start[0].1.playing().len(), 1);
     }
@@ -2673,7 +2828,7 @@ mod tests {
     fn a_window_ending_inside_a_clock_wait_does_not_count_it() {
         let dir = a_wait(Some("Track"));
         let window = parse_when("2026-10-20T20:00..2026-10-20T20:11", &now()).unwrap();
-        let report = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
         let coverage = &report.coverage[0];
         assert!(!coverage.covers(&clock(20, 10, 45)));
         assert!(coverage.covers(&clock(20, 10, 15)));
@@ -2691,7 +2846,7 @@ mod tests {
     fn a_window_opening_at_a_restart_does_not_inherit_the_crash() {
         let dir = a_wait(None);
         let window = parse_when("2026-10-20T20:12..2026-10-20T20:20", &now()).unwrap();
-        let report = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
         assert!(report.spans.is_empty(), "nothing played after the restart");
         assert!(
             report.at_start[0].1.playing().is_empty(),
@@ -2699,7 +2854,7 @@ mod tests {
         );
         // Opened before the wait began, it still opens on the track.
         let window = parse_when("2026-10-20T20:10:15..2026-10-20T20:20", &now()).unwrap();
-        let report = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
         assert_eq!(report.at_start[0].1.playing().len(), 1);
     }
 
@@ -2710,10 +2865,10 @@ mod tests {
         let dir = tree(&[20], "Track");
         let hosts = ["h".to_owned()];
         let long = parse_when("1970-01-01..2026-10-20", &now()).unwrap();
-        assert!(build(dir.path(), &hosts, long, &[]).is_err());
+        assert!(build(dir.path(), &hosts, long, &Hearing::default()).is_err());
 
         let ten_years = parse_when("2016-11-01..2026-10-20", &now()).unwrap();
-        let report = build(dir.path(), &hosts, ten_years, &[]).unwrap();
+        let report = build(dir.path(), &hosts, ten_years, &Hearing::default()).unwrap();
         assert_eq!(report.spans.len(), 1, "a long window still sees its end");
     }
 

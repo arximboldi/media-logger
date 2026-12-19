@@ -18,8 +18,34 @@ pub struct Sampled {
     /// `None` means PipeWire reported no default audio sink, which is a
     /// real state, not a failure.
     pub sink: Option<Sink>,
-    pub streams: Vec<Stream>,
+    pub streams: Vec<Sending>,
+    /// The meters this daemon has running, as the graph sees them.
+    pub meters: Vec<Metering>,
 }
+
+/// A stream, and where it is in the graph: what a meter is pointed at.
+#[derive(Clone, Debug)]
+pub struct Sending {
+    pub stream: Stream,
+    /// The node's id, which links name.
+    pub node: u64,
+    /// The node's serial, which a capture targets. Unlike the id it is
+    /// never reused, so a meter cannot end up on a stream that took a
+    /// vanished one's number.
+    pub serial: u64,
+}
+
+/// One of this daemon's meters, by the process running it, and every node
+/// linked into it.
+#[derive(Clone, Debug)]
+pub struct Metering {
+    pub pid: i64,
+    pub from: Vec<u64>,
+}
+
+/// What a meter calls its node, so it can be found in the graph -- and
+/// left out of it: it is a capture, never a stream sending sound.
+pub const METER: &str = "media-logger-meter";
 
 pub fn sample() -> Result<Sampled> {
     let output = Command::new("pw-dump")
@@ -32,7 +58,53 @@ pub fn sample() -> Result<Sampled> {
     Ok(Sampled {
         sink: default_sink(&objects),
         streams: streams(&objects),
+        meters: meters(&objects),
     })
+}
+
+/// The process behind a node, from the client it belongs to: only the
+/// client carries a pid.
+fn client_of<'a>(props: &Value, objects: &'a [Value]) -> Option<&'a Value> {
+    let id = props.get("client.id").and_then(Value::as_u64)?;
+    objects
+        .iter()
+        .find(|c| c.get("id").and_then(Value::as_u64) == Some(id))?
+        .get("info")?
+        .get("props")
+}
+
+/// This daemon's meters, and what feeds each one.
+///
+/// What tells a reading from the stream apart from a reading of anything
+/// else: a meter whose target went away is meant to fail rather than fall
+/// back to a default source, and this is how the daemon checks that it did.
+fn meters(objects: &[Value]) -> Vec<Metering> {
+    objects
+        .iter()
+        .filter_map(|o| {
+            let node = o.get("id")?.as_u64()?;
+            let props = o.get("info")?.get("props")?;
+            if props.get("node.name")?.as_str()? != METER {
+                return None;
+            }
+            let pid = client_of(props, objects)?
+                .get("application.process.id")?
+                .as_i64()?;
+            let from = objects
+                .iter()
+                .filter_map(|l| {
+                    if !l.get("type")?.as_str()?.ends_with(":Link") {
+                        return None;
+                    }
+                    let info = l.get("info")?;
+                    (info.get("input-node-id")?.as_u64()? == node)
+                        .then(|| info.get("output-node-id")?.as_u64())
+                        .flatten()
+                })
+                .collect();
+            Some(Metering { pid, from })
+        })
+        .collect()
 }
 
 /// Every program sending audio right now.
@@ -41,14 +113,15 @@ pub fn sample() -> Result<Sampled> {
 /// and silent, so recording an idle one would say Mixxx was playing
 /// whenever Mixxx happened to be running -- the mirror of the omission
 /// this exists to fix.
-fn streams(objects: &[Value]) -> Vec<Stream> {
+fn streams(objects: &[Value]) -> Vec<Sending> {
     objects
         .iter()
         .filter_map(|o| parse_stream(o, objects))
         .collect()
 }
 
-fn parse_stream(object: &Value, objects: &[Value]) -> Option<Stream> {
+fn parse_stream(object: &Value, objects: &[Value]) -> Option<Sending> {
+    let node = object.get("id")?.as_u64()?;
     let info = object.get("info")?;
     let props = info.get("props")?;
     if !props
@@ -64,21 +137,14 @@ fn parse_stream(object: &Value, objects: &[Value]) -> Option<Stream> {
     // The node names the stream; the client behind it names the process.
     // Only the client carries a pid, and the pid is what tells a stream
     // already covered by a player from one nothing on the bus accounts for.
-    let client = props
-        .get("client.id")
-        .and_then(Value::as_u64)
-        .and_then(|id| {
-            objects
-                .iter()
-                .find(|c| c.get("id").and_then(Value::as_u64) == Some(id))
-        })
-        .and_then(|c| c.get("info")?.get("props").cloned());
+    let serial = props.get("object.serial")?.as_u64()?;
+    let client = client_of(props, objects).cloned();
     let client_prop =
         |key: &str| -> Option<String> { Some(client.as_ref()?.get(key)?.as_str()?.to_owned()) };
     let app = client_prop("application.name")
         .or_else(|| props.get("application.name")?.as_str().map(str::to_owned))
         .or_else(|| props.get("node.name")?.as_str().map(str::to_owned))?;
-    Some(Stream {
+    let stream = Stream {
         app,
         binary: client_prop("application.process.binary"),
         pid: client
@@ -96,6 +162,13 @@ fn parse_stream(object: &Value, objects: &[Value]) -> Option<Stream> {
             .and_then(|p| p.get("channelVolumes"))
             .and_then(Value::as_array)
             .and_then(|v| v.iter().filter_map(Value::as_f64).max_by(f64::total_cmp)),
+        // Not something the graph can say: a meter has to listen.
+        sounding: None,
+    };
+    Some(Sending {
+        stream,
+        node,
+        serial,
     })
 }
 
@@ -237,18 +310,32 @@ mod tests {
                     "props": {"media.class": "Stream/Output/Audio",
                               "node.name": "Mixxx",
                               "media.name": "main out",
+                              "object.serial": 4410,
                               "client.id": 78},
                     "params": {"Props": [{"channelVolumes": [0.5, 0.857375]}]}}},
           {"id": 91,
            "info": {"state": "idle",
                     "props": {"media.class": "Stream/Output/Audio",
                               "node.name": "open but quiet",
+                              "object.serial": 4411,
                               "client.id": 78}}},
           {"id": 92,
            "info": {"state": "running",
                     "props": {"media.class": "Stream/Input/Audio",
                               "node.name": "a microphone",
-                              "client.id": 78}}}
+                              "object.serial": 4412,
+                              "client.id": 78}}},
+          {"id": 95,
+           "info": {"props": {"application.name": "pw-record",
+                              "application.process.id": 2001}}},
+          {"id": 96,
+           "info": {"state": "running",
+                    "props": {"media.class": "Stream/Input/Audio",
+                              "node.name": "media-logger-meter",
+                              "object.serial": 4420,
+                              "client.id": 95}}},
+          {"id": 97, "type": "PipeWire:Interface:Link",
+           "info": {"output-node-id": 90, "input-node-id": 96}}
         ]"#,
         )
         .expect("the fixture is valid json")
@@ -261,7 +348,8 @@ mod tests {
     fn a_running_stream_is_named_by_the_client_behind_it() {
         let found = streams(&graph());
         assert_eq!(found.len(), 1, "{found:?}");
-        let s = &found[0];
+        assert_eq!((found[0].node, found[0].serial), (90, 4410));
+        let s = &found[0].stream;
         assert_eq!(s.app, "Mixxx");
         assert_eq!(s.binary.as_deref(), Some("mixxx"));
         assert_eq!(s.pid, Some(132637));
@@ -275,12 +363,28 @@ mod tests {
     /// running, which is the mirror of the omission this exists to fix.
     #[test]
     fn an_idle_stream_is_not_playback() {
-        assert!(!streams(&graph()).iter().any(|s| s.app == "open but quiet"));
+        assert!(!streams(&graph())
+            .iter()
+            .any(|s| s.stream.app == "open but quiet"));
     }
 
     /// Only what leaves the machine. A microphone is a stream too.
     #[test]
     fn an_input_stream_is_not_output() {
-        assert!(!streams(&graph()).iter().any(|s| s.app == "a microphone"));
+        assert!(!streams(&graph())
+            .iter()
+            .any(|s| s.stream.app == "a microphone"));
+    }
+
+    /// A meter is found by its name and its process, with what feeds it:
+    /// the check that it is listening to the stream it was pointed at.
+    #[test]
+    fn a_meter_is_found_with_what_feeds_it() {
+        let found = meters(&graph());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].pid, 2001);
+        assert_eq!(found[0].from, [90]);
+        // A capture, so never itself a stream sending sound.
+        assert!(!streams(&graph()).iter().any(|s| s.stream.app == METER));
     }
 }

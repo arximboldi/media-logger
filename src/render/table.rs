@@ -309,6 +309,7 @@ mod tests {
             coverage: Vec::new(),
             unreadable: 0,
             ignored: Vec::new(),
+            unmeasured: Vec::new(),
         };
         // An empty report still has to agree about its shape.
         for row in rows(&report, &QuietHours::default()) {

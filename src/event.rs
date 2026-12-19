@@ -207,6 +207,17 @@ pub struct Stream {
     /// the mistake the sink's own volume already cost this log once.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
+    /// Whether anything above the silence floor came out of the stream
+    /// since the beat before. Absent where it was not measured: the first
+    /// beat a stream is seen, and every line written before the daemon
+    /// measured at all.
+    ///
+    /// A stream PipeWire calls running is not a stream making sound. A
+    /// browser tab holding an audio context open sends zeros for as long as
+    /// the tab is open, and went into the log as ten hours of playback over
+    /// a night nothing played.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sounding: Option<bool>,
 }
 
 impl Stream {

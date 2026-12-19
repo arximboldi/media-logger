@@ -10,6 +10,7 @@ pub mod anchor;
 pub mod audio;
 pub mod event;
 pub mod log;
+pub mod meter;
 pub mod mpris;
 pub mod query;
 pub mod quiet;

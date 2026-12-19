@@ -624,7 +624,13 @@ mod tests {
         let window =
             crate::query::parse_when("2025-01-01..2026-10-21", &at(2026, 10, 22, 12, 0)).unwrap();
         let integrity = crate::query::integrity(dir.path(), &hosts, &window).unwrap();
-        let report = crate::query::build(dir.path(), &hosts, window, &[]).unwrap();
+        let report = crate::query::build(
+            dir.path(),
+            &hosts,
+            window,
+            &crate::query::Hearing::default(),
+        )
+        .unwrap();
         let page = html(&report, &integrity, &QuietHours::default(), GainScale::Auto).unwrap();
 
         assert!(page.contains("class=\"bar\""), "the playback is drawn");
@@ -679,7 +685,13 @@ mod tests {
         let hosts = ["h".to_owned()];
         let window = crate::query::parse_when("2026-02-01..2026-03-31", &noon).unwrap();
         let integrity = crate::query::integrity(dir.path(), &hosts, &window).unwrap();
-        let report = crate::query::build(dir.path(), &hosts, window, &[]).unwrap();
+        let report = crate::query::build(
+            dir.path(),
+            &hosts,
+            window,
+            &crate::query::Hearing::default(),
+        )
+        .unwrap();
         assert!(!report.spans.is_empty(), "the sample is playback");
         let page = html(&report, &integrity, &QuietHours::default(), GainScale::Auto).unwrap();
         assert!(page.contains("<caption>March 2026"), "its month is drawn");
