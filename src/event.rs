@@ -31,6 +31,21 @@ pub struct Record {
     pub prev: String,
 }
 
+/// What ended a `clock_wait`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockWaitEnd {
+    /// The clock moved past the newest record: it was behind, and is now set.
+    ClockPassed,
+    /// The system reported its clock synchronised while it still read
+    /// earlier. The clock is trusted over the tree then: the newest record
+    /// is the one written at the wrong time, by a clock that ran ahead.
+    Synchronized,
+    /// Neither happened within `CLOCK_PATIENCE`. What follows is logged by a
+    /// clock that may still be wrong, and this line is the warning.
+    GaveUp,
+}
+
 /// Why a chain begins without a predecessor.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -234,6 +249,21 @@ pub enum Event {
     },
     DaemonStop {
         reason: String,
+    },
+    /// The daemon held off writing because the clock read earlier than the
+    /// newest record in the tree.
+    ///
+    /// A machine whose hardware clock lost its time boots at some fixed past
+    /// date, and until the network sets it, everything logged would be
+    /// filed under that date. The wait leaves an honest gap instead, and
+    /// this says what the gap was.
+    ClockWait {
+        /// What the clock read when the daemon started.
+        read: String,
+        /// When the newest record in the tree was written.
+        last_record: String,
+        waited_s: u64,
+        ended: ClockWaitEnd,
     },
     ChainRestart {
         reason: RestartReason,

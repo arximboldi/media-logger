@@ -192,6 +192,7 @@ opposing reading would pick at.
 | `player_appeared` / `player_gone` | Bus name acquired / lost | `player`, `bus_name` |
 | `sink_changed` | A sample differs from the previous one | `sink`, `previous`. Timestamp is **detection** time, not occurrence — see below |
 | `daemon_start` / `daemon_stop` | Service lifecycle | `version`, `reason` |
+| `clock_wait` | After `daemon_start`, when startup found the clock behind the newest record and held off writing | `read`, `last_record`, `waited_s`, `ended` (`clock_passed`, `synchronized` or `gave_up`) |
 | `suspend` | logind announces a sleep; written while a delay lock holds it back | — |
 | `resume` | The kernel's clocks show the machine slept; first line after waking | `asleep_s` |
 | `rollover` | Day boundary | `chain_head`, `line_count`, `date` |
@@ -525,6 +526,18 @@ to claim a line that already has a successor. Links that jump between files
 against date order are listed as *out of date order*, in `verify` and in every
 report's footer, because a reader comparing dates would find them anyway.
 
+The daemon also avoids creating them. At startup, a clock reading earlier than
+the newest record anywhere in the tree is taken to be wrong — a hardware clock
+that lost power boots at a fixed past date — and nothing is written until the
+clock passes that record or systemd reports it synchronised, for at most an
+hour, each question to systemd bounded on its own. The newest record anywhere,
+not the one the chain ends at: a wrong clock that did get to write leaves the
+chain ending at a time as wrong as itself. A `clock_wait` record then states
+the wait and how it ended; `gave_up` warns that what follows was logged by a
+clock never confirmed. Reports treat it as the end of a stretch of recording,
+so the wait shows as time with no record however short it was. Only startup is
+guarded: a running clock has already been set.
+
 The daemon resumes from the file the chain actually ends in — the one whose
 last line nothing follows — not the newest by name. A clock that ran ahead
 leaves a file named for a date still to come, and resuming from it after the
@@ -700,6 +713,7 @@ requires a separate `verify` run to be trusted will be circulated without one.
 | A token is copied into the tree, never renamed into it | `rename(2)` cannot cross a mount point, and the scratch directory is the one `StateDirectory=` makes, which systemd bind-mounts into the unit's own namespace — the same disk, a different mount. Every stamp was granted, verified, and then dropped with `EXDEV`, hourly, for every pending day, visible only in the journal. The rename was wrong about where the tree is rather than about systemd: a log tree on another disk, which is an ordinary thing to want, failed identically. Copied to `<token>.part` beside the day file and renamed within that directory, so the move is still atomic and a reader still sees a whole token or none. |
 | A pending day says how long it has been pending | "Not yet stamped" reads the same after an hour offline and after a fortnight broken, and it said exactly that for three days while every stamp was being granted and thrown away. Both readers now carry the duration: `verify` per day and in its summary, the report footer on the oldest day of each run, since a run groups days that say the same thing. Measured from the end of the day it covers rather than the file's mtime, which a replicated tree rewrites. No threshold and no word for "too long" — the number grows, which is the whole of what needs saying. |
 | Verify by following links, not file order | A wrong clock files lines under the wrong date. On 2026-12-05 one host booted with its clock at 2025-01-01, and name-order verification called its intact chain broken. Fork and duplicate checks keep a copied run from passing; requiring links inside a file to join adjacent lines, and every line but `rollover` to sit in the file for its own date, keeps reordered or moved lines from passing. |
+| Wait for a believable clock at startup, rather than log under a wrong one | A gap in the record is reported as one; records dated a year early cannot answer what played when, and they dragged every whole-tree report back to that date. Leaving the wait on systemd's "synchronised" flag as well as on the clock passing the newest record means a tree whose newest record is the wrong one does not stall the daemon; the hour's cap covers a machine that can confirm neither, at the cost of a gap rather than silence until some far date. |
 | Refuse a window over ~10 years; collapse months with no record | Both renderers once capped the days they drew, silently, and a window opening at a stray early day showed only its empty start. Refusing is visible; a run of unrecorded months is one labelled block, so a long window costs no scrolling and hides nothing. |
 | Create a missing `<logs-root>`, and record it | A Syncthing folder is a plain directory with no mount step to race, so refusing would only mean a machine silently logs nothing. The risk worth guarding is a *silent* fresh start, which `chain_restart` already covers. |
 

@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use zbus::Connection;
 
-use media_logger::event::{Event, Playing, Sink, SinkChange, Stream};
+use media_logger::event::{ClockWaitEnd, Event, Playing, Sink, SinkChange, Stream};
 use media_logger::log::Log;
 use media_logger::{anchor, audio, log, mpris, query, quiet, render, sleep};
 
@@ -30,6 +30,25 @@ const ANCHOR_EVERY: Duration = Duration::from_secs(3600);
 /// emits property changes rapidly, without making the record meaningfully
 /// staler than the event it accompanies.
 const SINK_CACHE: Duration = Duration::from_secs(1);
+
+/// The precision and shape of a record's own `ts_utc`.
+const UTC_MILLIS: &str = "%Y-%m-%dT%H:%M:%S%.3fZ";
+
+/// How often a clock found behind the log is looked at again.
+const CLOCK_POLL: Duration = Duration::from_secs(5);
+
+/// Longest the daemon holds off for a clock found behind the log.
+///
+/// A network clock arrives within seconds of the network. Past an hour it is
+/// not coming soon -- an offline machine, or one that cannot report its
+/// clock synchronised -- and an hour of gap is then the lesser loss than a
+/// daemon that waits silently until some date that may be a year away. It
+/// logs, and says the clock was never confirmed.
+const CLOCK_PATIENCE: Duration = Duration::from_secs(3600);
+
+/// Longest one question to timedated may take. A bus that never answers
+/// must not hold the wait past `CLOCK_PATIENCE`.
+const CLOCK_ASK: Duration = Duration::from_secs(5);
 
 #[derive(Parser)]
 #[command(name = "media-logger", version, about)]
@@ -638,19 +657,24 @@ impl SinkCache {
 }
 
 async fn run(root: PathBuf, host: String, heartbeat: Duration) -> Result<()> {
-    let now = Zoned::now();
+    let started = Zoned::now();
     // resume declares any discontinuity in-band itself, so verification
     // reports a restart rather than corruption.
-    let (mut log, restart) = Log::resume(&root, &host, &now)?;
+    let (mut log, restart) = Log::resume(&root, &host, &started)?;
     if let Some(restart) = &restart {
         eprintln!("media-logger: chain restarted ({:?})", restart.reason);
     }
+    let wait = wait_for_clock(&log, &started).await;
+    let now = Zoned::now();
     log.append(
         &Event::DaemonStart {
             version: VERSION.to_owned(),
         },
         &now,
     )?;
+    if let Some(wait) = wait {
+        log.append(&wait, &now)?;
+    }
 
     let conn = mpris::connect().await?;
     let (tx, mut rx) = mpsc::channel::<Signal>(64);
@@ -768,6 +792,86 @@ async fn run(root: PathBuf, host: String, heartbeat: Duration) -> Result<()> {
         &Zoned::now(),
     )?;
     Ok(())
+}
+
+/// Holds off while the clock reads earlier than the newest record.
+///
+/// A machine whose hardware clock lost power boots at some fixed past date,
+/// and stays there until the network sets it. Logging meanwhile files
+/// records under that date -- a day file a year early, whose entries
+/// cannot answer what played when -- so nothing is written until the clock
+/// is believable. The gap that leaves shows in every report as unrecorded
+/// time, which is what it was, and the returned event says why.
+///
+/// The wait also ends when the system reports its clock synchronised: then
+/// the clock is right and the tree's newest record is the one that was
+/// written at the wrong time, and waiting for the clock to pass it could
+/// take years. Failing both, it ends after `CLOCK_PATIENCE`.
+///
+/// Only at startup. A running clock is already set; the reset happens at
+/// boot, before anything has disciplined it.
+async fn wait_for_clock(log: &Log, started: &Zoned) -> Option<Event> {
+    let last = log.behind(started)?;
+    eprintln!(
+        "media-logger: the clock reads {started}, before the newest record ({last}); \
+         waiting for it to be set before logging"
+    );
+    let waiting = Instant::now();
+    let mut complained = false;
+    let ended = loop {
+        if log.behind(&Zoned::now()).is_none() {
+            break ClockWaitEnd::ClockPassed;
+        }
+        let asked = tokio::time::timeout(CLOCK_ASK, clock_synchronized()).await;
+        match asked.unwrap_or_else(|_| Err(anyhow::anyhow!("timedated did not answer"))) {
+            Ok(true) => break ClockWaitEnd::Synchronized,
+            Ok(false) => {}
+            // Once: the answer will not change every five seconds.
+            Err(e) if !complained => {
+                eprintln!("media-logger: could not ask whether the clock is synchronised: {e:#}");
+                complained = true;
+            }
+            Err(_) => {}
+        }
+        if waiting.elapsed() >= CLOCK_PATIENCE {
+            break ClockWaitEnd::GaveUp;
+        }
+        tokio::time::sleep(CLOCK_POLL).await;
+    };
+    eprintln!(
+        "media-logger: {}, logging",
+        match ended {
+            ClockWaitEnd::ClockPassed => "the clock is past the newest record",
+            ClockWaitEnd::Synchronized => "the clock is synchronised",
+            ClockWaitEnd::GaveUp => "the clock was never confirmed",
+        }
+    );
+    Some(Event::ClockWait {
+        read: started.timestamp().strftime(UTC_MILLIS).to_string(),
+        last_record: last.strftime(UTC_MILLIS).to_string(),
+        waited_s: waiting.elapsed().as_secs(),
+        ended,
+    })
+}
+
+/// Whether systemd reports the system clock synchronised to a time source.
+///
+/// Asked of timedated, which reads the kernel's own flag and so answers
+/// whichever NTP client the machine runs. Unbounded on its own; the caller
+/// puts a time on it.
+async fn clock_synchronized() -> Result<bool> {
+    let ask = async {
+        let conn = Connection::system().await?;
+        let proxy = zbus::fdo::PropertiesProxy::builder(&conn)
+            .destination("org.freedesktop.timedate1")
+            .path("/org/freedesktop/timedate1")
+            .build()
+            .await?;
+        let iface = zbus::names::InterfaceName::try_from("org.freedesktop.timedate1")?;
+        let value = proxy.get(iface, "NTPSynchronized").await?;
+        anyhow::Ok(bool::try_from(value)?)
+    };
+    ask.await
 }
 
 async fn spawn_name_watcher(conn: &Connection, tx: mpsc::Sender<Signal>) -> Result<()> {

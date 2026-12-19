@@ -26,6 +26,9 @@ pub struct Log {
     host_root: PathBuf,
     host: String,
     head: String,
+    /// The newest time any record in the tree was written at, by whichever
+    /// clock wrote it.
+    last: Option<jiff::Timestamp>,
     open: Option<OpenDay>,
     /// Held for the writer's lifetime. Two daemons appending to one tree
     /// would interleave lines and break the chain in a way indistinguishable
@@ -146,8 +149,11 @@ impl Log {
         }
 
         let mut head = GENESIS.to_owned();
+        let mut last = None;
         if restart.is_none() {
-            match tip_file(&host_root)? {
+            let (tip, newest) = tip_file(&host_root)?;
+            last = newest;
+            match tip {
                 None => {
                     restart = Some(Restart {
                         reason: RestartReason::EmptyTree,
@@ -170,6 +176,7 @@ impl Log {
             host_root,
             host: host.to_owned(),
             head,
+            last,
             open: None,
             _lock,
         };
@@ -183,6 +190,18 @@ impl Log {
             )?;
         }
         Ok((log, restart))
+    }
+
+    /// The newest record's time, if `now` is earlier than it.
+    ///
+    /// A clock reading before something this log already wrote is wrong,
+    /// and what it would write next would be filed under a day that has
+    /// long passed. Newest anywhere in the tree, not merely at the chain's
+    /// end: a wrong clock that did get to write leaves the chain ending at
+    /// a time as wrong as itself, which it would pass at once. See the
+    /// daemon's startup, which waits on this.
+    pub fn behind(&self, now: &Zoned) -> Option<jiff::Timestamp> {
+        self.last.filter(|last| now.timestamp() < *last)
     }
 
     /// Appends one event, rolling to a new day file first if the local date
@@ -306,6 +325,7 @@ impl Log {
         }
 
         self.head = hash_line(&line);
+        self.last = self.last.max(Some(now.timestamp()));
         Ok(self.head.clone())
     }
 
@@ -521,10 +541,11 @@ pub fn day_files(host_root: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// The day file the chain ends in: the one whose last line nothing follows.
+/// The day file the chain ends in -- the one whose last line nothing
+/// follows -- and the newest time any line in the tree was written at.
 ///
-/// Usually the newest by name, but not after a clock that ran ahead. Its
-/// lines sit in a file named for a date still to come, which stays the
+/// Usually the newest file by name, but not after a clock that ran ahead.
+/// Its lines sit in a file named for a date still to come, which stays the
 /// newest by name long after the writer has moved on. Resuming from it
 /// would give its last line a second successor, a fork, on every restart.
 ///
@@ -533,24 +554,27 @@ pub fn day_files(host_root: &Path) -> Result<Vec<PathBuf>> {
 /// does not parse is set aside here, and `recover_tail` repairs it in
 /// whichever file is chosen. Where several files end unfollowed -- a chain
 /// that restarted -- the newest by name wins, as it always did.
-fn tip_file(host_root: &Path) -> Result<Option<PathBuf>> {
+///
+/// The newest time is read in the same pass because it is a different
+/// question: the chain can end at a line a wrong clock wrote.
+fn tip_file(host_root: &Path) -> Result<(Option<PathBuf>, Option<jiff::Timestamp>)> {
     #[derive(serde::Deserialize)]
-    struct Prev {
+    struct Line {
         prev: String,
+        ts_utc: String,
     }
 
     let files = day_files(host_root)?;
-    if files.len() <= 1 {
-        return Ok(files.into_iter().next());
-    }
     let mut last = Vec::with_capacity(files.len());
     let mut followed = std::collections::HashSet::new();
+    let mut newest: Option<jiff::Timestamp> = None;
     for path in &files {
         let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         let mut tail = None;
         for raw in data.split(|b| *b == b'\n') {
-            if let Ok(line) = serde_json::from_slice::<Prev>(raw) {
+            if let Ok(line) = serde_json::from_slice::<Line>(raw) {
                 followed.insert(line.prev);
+                newest = newest.max(line.ts_utc.parse().ok());
                 tail = Some(raw);
             }
         }
@@ -565,7 +589,7 @@ fn tip_file(host_root: &Path) -> Result<Option<PathBuf>> {
         .rev()
         .find(|(_, hash)| hash.as_ref().is_some_and(|h| !followed.contains(h)))
         .map(|(path, _)| path.clone());
-    Ok(unfollowed.or_else(|| files.last().cloned()))
+    Ok((unfollowed.or_else(|| files.last().cloned()), newest))
 }
 
 /// `YYYY-MM-DD.jsonl`
@@ -1121,6 +1145,39 @@ mod tests {
 
         let report = verify(&dir.path().join("h")).unwrap();
         assert!(report.ok(), "{:?}", report.problems);
+    }
+
+    /// The daemon waits on this before writing anything, so it has to come
+    /// from the tree: a restarted daemon has no other memory of the time.
+    #[test]
+    fn a_clock_behind_the_tree_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        populate(dir.path(), 22, 3);
+
+        let (log, _) = Log::resume(dir.path(), "h", &at(1, 0)).unwrap();
+        assert_eq!(log.behind(&at(1, 0)), Some(at(22, 2).timestamp()));
+        assert_eq!(log.behind(&at(22, 3)), None, "a clock past it is fine");
+    }
+
+    /// A wrong clock that got to write leaves the chain ending at a time as
+    /// wrong as itself. Judged by the chain's end, the next start under the
+    /// same wrong clock passed at once, though the tree holds later times.
+    #[test]
+    fn a_clock_is_judged_by_the_newest_record_not_the_last() {
+        let dir = tempfile::tempdir().unwrap();
+        populate(dir.path(), 22, 3);
+        let wrong = |month: i8| {
+            jiff::civil::date(2025, month, 1)
+                .at(1, 0, 0, 0)
+                .to_zoned(TimeZone::UTC)
+                .unwrap()
+        };
+        let (mut log, _) = Log::resume(dir.path(), "h", &wrong(1)).unwrap();
+        log.append(&beat(), &wrong(1)).unwrap();
+        drop(log);
+
+        let (log, _) = Log::resume(dir.path(), "h", &wrong(6)).unwrap();
+        assert_eq!(log.behind(&wrong(6)), Some(at(22, 2).timestamp()));
     }
 
     #[test]

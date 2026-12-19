@@ -66,7 +66,10 @@ media-logger --root ~/logs verify
 predecessor the first line is a `chain_restart` naming the reason, so `verify` reports a
 declared discontinuity rather than corruption. `verify` follows the hash links rather than
 the file names, so lines a wrong clock filed under the wrong date are listed as *out of
-date order* instead of breaking the chain.
+date order* instead of breaking the chain. The daemon avoids writing them: started with
+a clock behind the newest record in the tree, it waits until the clock passes it or systemd
+reports it synchronised, for at most an hour, and records the wait as `clock_wait`; reports
+count the wait as time with no record.
 
 ### Layout
 

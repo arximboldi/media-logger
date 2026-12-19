@@ -644,12 +644,24 @@ fn beat_gap(period: Option<f64>) -> i64 {
     log::run_gap(period.unwrap_or(GAP_FALLBACK / 3.0)) as i64
 }
 
-fn merge_beats(mut points: Vec<Zoned>, period: Option<f64>) -> Vec<(Zoned, Zoned)> {
+/// `breaks` are moments the log declares it was not recording up to --
+/// a `clock_wait` -- which no stretch may run across however close the
+/// beats either side of them are.
+fn merge_beats(
+    mut points: Vec<Zoned>,
+    period: Option<f64>,
+    breaks: &[Zoned],
+) -> Vec<(Zoned, Zoned)> {
     let step = period.unwrap_or(GAP_FALLBACK / 3.0);
     let tolerance = log::run_gap(step);
     points.sort();
     let mut out: Vec<(Zoned, Zoned)> = Vec::new();
+    let mut before: Option<Zoned> = None;
     for p in points {
+        let broken = before
+            .as_ref()
+            .is_some_and(|b| breaks.iter().any(|at| at > b && *at <= p));
+        before = Some(p.clone());
         // A beat stands for the interval it samples -- that is what makes it
         // a heartbeat rather than a timestamp -- so it covers until the next
         // one is due, and consecutive beats join into one unbroken stretch.
@@ -658,7 +670,8 @@ fn merge_beats(mut points: Vec<Zoned>, period: Option<f64>) -> Vec<(Zoned, Zoned
         };
         match out.last_mut() {
             Some((_, end))
-                if (&p - &*end).total(jiff::Unit::Second).unwrap_or(f64::MAX) <= tolerance =>
+                if !broken
+                    && (&p - &*end).total(jiff::Unit::Second).unwrap_or(f64::MAX) <= tolerance =>
             {
                 if until > *end {
                     *end = until;
@@ -801,6 +814,8 @@ fn build_host(
     let mut seen: Option<Zoned> = None;
     // Whether that line was a `suspend`, which says a sleep began there.
     let mut announced = false;
+    // Where the daemon says it recorded nothing for a while before.
+    let mut breaks: Vec<Zoned> = Vec::new();
 
     for (record, ts) in lines {
         // A line stamped after the window can still be *about* it: the
@@ -884,6 +899,9 @@ fn build_host(
             }
         }
         announced = record.kind == "suspend";
+        if record.kind == "clock_wait" {
+            breaks.push(ts.clone());
+        }
 
         // The lead-in counts too: whether the daemon was running at the
         // moment a window opens is answered by the beat before it.
@@ -924,7 +942,7 @@ fn build_host(
         coverage: Coverage {
             host: host.to_owned(),
             gap,
-            up: merge_beats(beats, period),
+            up: merge_beats(beats, period, &breaks),
             asleep,
         },
         spans: spans_from(&timeline, host, gap),
@@ -1142,7 +1160,9 @@ fn apply(
         // is what says what is playing now. `suspend` clears nothing. It
         // is written on the way in, and a suspend that is called off is
         // followed by more of the same playing, not by a silence.
-        "daemon_stop" | "resume" => state.players.clear(),
+        // A clock_wait says nothing was watched for a while before it, so
+        // what played then is not known to be playing still.
+        "daemon_stop" | "resume" | "clock_wait" => state.players.clear(),
         _ => {}
     }
 }
@@ -1996,6 +2016,7 @@ mod tests {
         let apart = merge_beats(
             vec![now(), now().checked_add(JiffSpan::new().hours(5)).unwrap()],
             Some(20.0),
+            &[],
         );
         assert_eq!(apart.len(), 2, "a five-hour silence is not coverage");
 
@@ -2007,6 +2028,7 @@ mod tests {
                 now().checked_add(JiffSpan::new().seconds(40)).unwrap(),
             ],
             Some(20.0),
+            &[],
         );
         assert_eq!(together.len(), 1);
         assert_eq!(
@@ -2490,6 +2512,69 @@ mod tests {
         let mut other = one.clone();
         other.kind = "playback".to_owned();
         assert_eq!(sample_times(&other, &at, &TimeZone::UTC, None).len(), 1);
+    }
+
+    /// A daemon that held off for its clock recorded nothing while it waited,
+    /// and coverage bridged the wait as if it had: beats a couple of minutes
+    /// apart are one unbroken stretch, and nothing said why these were apart.
+    #[test]
+    fn a_clock_wait_is_a_gap_in_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = |h: i8, m: i8| {
+            jiff::civil::date(2026, 10, 20)
+                .at(h, m, 0, 0)
+                .to_zoned(TimeZone::UTC)
+                .unwrap()
+        };
+        let beat = |log: &mut Log, at: &Zoned| {
+            log.append(
+                &Event::Heartbeat(Box::new(FullBeat {
+                    streams: Vec::new(),
+                    players: vec![playing("Track")],
+                    sink: None,
+                    state: "fp".to_owned(),
+                    beats: 1,
+                    since: String::new(),
+                    every_s: None,
+                })),
+                at,
+            )
+            .unwrap();
+        };
+        let (mut log, _) = Log::resume(dir.path(), "h", &t(20, 0)).unwrap();
+        for m in 0..=10 {
+            beat(&mut log, &t(20, m));
+        }
+        // Crashed after 20:10, back at 20:12 after waiting for the clock.
+        log.append(
+            &Event::ClockWait {
+                read: "2025-01-01T00:00:00.000Z".to_owned(),
+                last_record: "2026-10-20T20:10:00.000Z".to_owned(),
+                waited_s: 90,
+                ended: crate::event::ClockWaitEnd::Synchronized,
+            },
+            &t(20, 12),
+        )
+        .unwrap();
+        for m in 12..=20 {
+            beat(&mut log, &t(20, m));
+        }
+
+        let window = parse_when("2026-10-20", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
+        assert!(!report.coverage[0]
+            .covers(&t(20, 11).checked_add(JiffSpan::new().seconds(30)).unwrap()));
+        assert!(
+            report.coverage[0].covers(&t(20, 15)),
+            "and resumes after it"
+        );
+        assert!(
+            report
+                .spans
+                .iter()
+                .all(|s| s.end <= t(20, 12) || s.start >= t(20, 12)),
+            "no track is drawn playing across it"
+        );
     }
 
     /// A window too long to draw is refused, never drawn in part: the part
