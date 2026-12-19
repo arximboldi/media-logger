@@ -659,19 +659,10 @@ fn merge_beats(
     let mut out: Vec<(Zoned, Zoned)> = Vec::new();
     let mut before: Option<Zoned> = None;
     for p in points {
-        let broken = before.as_ref().and_then(|b| {
-            breaks
-                .iter()
-                .find(|(_, until)| until > b && *until <= p)
-                .map(|(from, _)| from.clone().max(b.clone()))
-        });
+        let broken = before
+            .as_ref()
+            .is_some_and(|b| breaks.iter().any(|(_, until)| until > b && *until <= p));
         before = Some(p.clone());
-        if let (Some(stop), Some((_, end))) = (&broken, out.last_mut()) {
-            if *end > *stop {
-                *end = stop.clone();
-            }
-        }
-        let broken = broken.is_some();
         // A beat stands for the interval it samples -- that is what makes it
         // a heartbeat rather than a timestamp -- so it covers until the next
         // one is due, and consecutive beats join into one unbroken stretch.
@@ -688,6 +679,16 @@ fn merge_beats(
                 }
             }
             _ => out.push((p, until)),
+        }
+    }
+    // Nor does the last beat before a wait claim any of it. Cut here, once
+    // the stretches are known, rather than as the beat after the wait is
+    // read: a window that ends inside the wait has no such beat.
+    for (start, end) in &mut out {
+        for (from, until) in breaks {
+            if *from < *end && *until > *start {
+                *end = from.clone().max(start.clone());
+            }
         }
     }
     out
@@ -853,9 +854,6 @@ fn build_host(
         // back empty -- "nothing was playing" about a track that was.
         let past = ts > window.to;
 
-        if !past && ts >= window.from && at_start.is_none() {
-            at_start = Some(state.clone());
-        }
         // One line, but possibly many moments: a collapsed heartbeat
         // stands for every beat it replaced, and each is proof the
         // daemon was alive then.
@@ -891,6 +889,24 @@ fn build_host(
         // that was playing came back as "nothing playing", on the
         // loudspeaker of the afternoon, under a timestamp from the night.
         let bears = !past || samples.first().is_some_and(|first| *first <= window.to);
+        if !past && ts >= window.from && at_start.is_none() {
+            // What was already true -- unless a wait for the clock had begun
+            // by then, which ended what was known: a window opening at a
+            // restart said "playing" above "nothing played in this window".
+            // A silence alone does not: the last beat before it still
+            // speaks for the moments it stands for, and a window may open
+            // in one of them.
+            let mut opening = state.clone();
+            if let Some(before) = &seen {
+                if breaks
+                    .iter()
+                    .any(|(from, until)| until > before && *until <= ts && *from <= window.from)
+                {
+                    opening.players.clear();
+                }
+            }
+            at_start = Some(opening);
+        }
         if bears {
             if silent {
                 state.players.clear();
@@ -988,6 +1004,9 @@ fn build_host(
 /// longer than a day leaves the opening state genuinely unknown. And one
 /// line past the end, no more: the open run is rewritten in place, so the
 /// first line stamped after the window may be the one that describes it.
+/// And a `clock_wait` straight after that line: the daemon writes it just
+/// after its `daemon_start`, and it says how long before both nothing was
+/// recorded -- which may be the moment asked about.
 fn read_lines(
     host_root: &Path,
     window: &Window,
@@ -996,8 +1015,9 @@ fn read_lines(
     let lead_in = window.from.checked_sub(JiffSpan::new().days(1))?.date();
     let mut lines = Vec::new();
     let mut unreadable = 0usize;
+    let mut beyond = false;
 
-    for path in day_files(host_root)? {
+    'files: for path in day_files(host_root)? {
         let Some(date) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -1021,11 +1041,14 @@ fn read_lines(
                 continue;
             };
             let ts = instant.to_zoned(tz.clone());
-            let past = ts > window.to;
-            lines.push((record, ts));
-            if past {
-                break;
+            if beyond {
+                if record.kind == "clock_wait" {
+                    lines.push((record, ts));
+                }
+                break 'files;
             }
+            beyond = ts > window.to;
+            lines.push((record, ts));
         }
     }
     Ok((lines, unreadable))
@@ -2541,28 +2564,20 @@ mod tests {
         assert_eq!(sample_times(&other, &at, &TimeZone::UTC, None).len(), 1);
     }
 
-    /// A daemon that held off for its clock recorded nothing while it waited,
-    /// and that has to show. Coverage bridged the wait as if it had, since
-    /// beats a couple of minutes apart are one unbroken stretch; the beat
-    /// before it went on claiming its whole interval into the wait; and the
-    /// `daemon_start` written just before the `clock_wait` carried the track
-    /// of before the crash on to the end of the wait.
-    #[test]
-    fn a_clock_wait_is_a_gap_in_the_record() {
+    /// The log of a daemon that crashed after its 20:10 beat, started again
+    /// at 20:10:30 and waited ninety seconds for its clock, written as the
+    /// daemon writes it: `daemon_start`, then `clock_wait`, both at 20:12.
+    /// "Track" plays up to the crash; `after` is what plays once it is back.
+    fn a_wait(after: Option<&str>) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let t = |h: i8, m: i8, s: i8| {
-            jiff::civil::date(2026, 10, 20)
-                .at(h, m, s, 0)
-                .to_zoned(TimeZone::UTC)
-                .unwrap()
-        };
-        let beat = |log: &mut Log, at: &Zoned| {
+        let t = clock;
+        let beat = |log: &mut Log, title: Option<&str>, at: &Zoned| {
             log.append(
                 &Event::Heartbeat(Box::new(FullBeat {
                     streams: Vec::new(),
-                    players: vec![playing("Track")],
+                    players: title.map(playing).into_iter().collect(),
                     sink: None,
-                    state: "fp".to_owned(),
+                    state: format!("fp-{title:?}"),
                     beats: 1,
                     since: String::new(),
                     every_s: None,
@@ -2573,10 +2588,8 @@ mod tests {
         };
         let (mut log, _) = Log::resume(dir.path(), "h", &t(20, 0, 0)).unwrap();
         for m in 0..=10 {
-            beat(&mut log, &t(20, m, 0));
+            beat(&mut log, Some("Track"), &t(20, m, 0));
         }
-        // Crashed after 20:10; started again at 20:10:30 and waited ninety
-        // seconds for the clock. Written as the daemon writes it.
         log.append(
             &Event::DaemonStart {
                 version: "test".to_owned(),
@@ -2595,9 +2608,21 @@ mod tests {
         )
         .unwrap();
         for m in 12..=20 {
-            beat(&mut log, &t(20, m, 0));
+            beat(&mut log, after, &t(20, m, 0));
         }
+        dir
+    }
 
+    /// A daemon that held off for its clock recorded nothing while it waited,
+    /// and that has to show. Coverage bridged the wait as if it had, since
+    /// beats a couple of minutes apart are one unbroken stretch; the beat
+    /// before it went on claiming its whole interval into the wait; and the
+    /// `daemon_start` written just before the `clock_wait` carried the track
+    /// of before the crash on to the end of the wait.
+    #[test]
+    fn a_clock_wait_is_a_gap_in_the_record() {
+        let t = clock;
+        let dir = a_wait(Some("Track"));
         let window = parse_when("2026-10-20", &now()).unwrap();
         let report = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
         let coverage = &report.coverage[0];
@@ -2618,6 +2643,64 @@ mod tests {
             "the track is last known playing at 20:10: {:?}",
             before.iter().map(|s| s.end.to_string()).collect::<Vec<_>>()
         );
+    }
+
+    /// Asked about a moment inside the wait, the log knows nothing. It
+    /// answered with the track of before the crash, and "the logger was
+    /// running", because an instant stops reading at the first line after
+    /// it -- the `daemon_start` -- and never reached the `clock_wait` that
+    /// says the moment went unrecorded.
+    #[test]
+    fn an_instant_inside_a_clock_wait_is_unrecorded() {
+        let dir = a_wait(Some("Track"));
+        let hosts = ["h".to_owned()];
+        let inside = parse_when("2026-10-20T20:10:45", &now()).unwrap();
+        let report = build(dir.path(), &hosts, inside, &[]).unwrap();
+        assert_eq!(
+            report.standing("h", &clock(20, 10, 45)),
+            Standing::Unrecorded
+        );
+        let before = parse_when("2026-10-20T20:10:15", &now()).unwrap();
+        let report = build(dir.path(), &hosts, before, &[]).unwrap();
+        assert_eq!(report.standing("h", &clock(20, 10, 15)), Standing::Running);
+        assert_eq!(report.at_start[0].1.playing().len(), 1);
+    }
+
+    /// A window that closes inside the wait sees no line after it in the
+    /// window, and the beat before the wait went on claiming its interval:
+    /// the wait was cut from it only when a later beat was read.
+    #[test]
+    fn a_window_ending_inside_a_clock_wait_does_not_count_it() {
+        let dir = a_wait(Some("Track"));
+        let window = parse_when("2026-10-20T20:00..2026-10-20T20:11", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
+        let coverage = &report.coverage[0];
+        assert!(!coverage.covers(&clock(20, 10, 45)));
+        assert!(coverage.covers(&clock(20, 10, 15)));
+        assert!(
+            coverage.secs(&clock(20, 0, 0), &clock(20, 11, 0)) <= 630,
+            "recorded until the wait began at 20:10:30"
+        );
+    }
+
+    /// A window that opens at the restart opens on what the restarted daemon
+    /// saw, not on the track of before the crash: the opening state was
+    /// taken before the wait cleared it, and the report said "mpd playing"
+    /// at 20:12 above "nothing played in this window".
+    #[test]
+    fn a_window_opening_at_a_restart_does_not_inherit_the_crash() {
+        let dir = a_wait(None);
+        let window = parse_when("2026-10-20T20:12..2026-10-20T20:20", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
+        assert!(report.spans.is_empty(), "nothing played after the restart");
+        assert!(
+            report.at_start[0].1.playing().is_empty(),
+            "so nothing was playing as the window opened"
+        );
+        // Opened before the wait began, it still opens on the track.
+        let window = parse_when("2026-10-20T20:10:15..2026-10-20T20:20", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &[]).unwrap();
+        assert_eq!(report.at_start[0].1.playing().len(), 1);
     }
 
     /// A window too long to draw is refused, never drawn in part: the part
