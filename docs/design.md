@@ -300,7 +300,9 @@ duplicate that for nothing. A suffix would also break chronological sorting —
 would make an intact chain look corrupt. The daemon appends to the day's file
 across restarts, reading the last line's hash on startup. A partial line left
 by a crash is detected and truncated at startup rather than starting a new
-file.
+file. A whole record that lost only its newline -- the line and the newline are
+two writes -- is finished instead, since the record was written and the chain
+hashes it without the newline.
 
 Files are named by **local** date, since Ruhezeiten are local-wall-clock
 boundaries. The October DST file therefore contains 25 hours and the March one

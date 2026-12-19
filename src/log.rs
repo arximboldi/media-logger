@@ -613,7 +613,21 @@ fn is_day_file(name: &str) -> bool {
 /// mid-write leaves a partial final line; dropping it is correct and keeps the
 /// chain continuous, where starting a fresh file would break it.
 fn recover_tail(path: &Path) -> Result<Option<String>> {
-    let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+
+    // A line and its newline are two writes. A crash between them leaves a
+    // whole record with nothing after it, and that is finished, not cut:
+    // the record was written, the chain hashes it without the newline, and
+    // `tip_file` has already counted it as the line the chain ends at.
+    let unterminated = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    if unterminated < data.len() && serde_json::from_slice::<Record>(&data[unterminated..]).is_ok()
+    {
+        let mut file = OpenOptions::new().append(true).open(path)?;
+        file.write_all(b"\n")
+            .with_context(|| format!("finishing the last line of {}", path.display()))?;
+        file.sync_all()?;
+        data.push(b'\n');
+    }
 
     let mut end = if data.ends_with(b"\n") {
         data.len()
@@ -1178,6 +1192,34 @@ mod tests {
 
         let (log, _) = Log::resume(dir.path(), "h", &wrong(6)).unwrap();
         assert_eq!(log.behind(&wrong(6)), Some(at(22, 2).timestamp()));
+    }
+
+    /// The line and its newline are two writes, and a crash between them
+    /// leaves a whole record with nothing after it. Cutting it lost the
+    /// record, and when it was the day's only one, it lost the chain too:
+    /// resume found no intact line and started a new one.
+    #[test]
+    fn a_whole_line_missing_its_newline_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        populate(dir.path(), 22, 3);
+        let (mut log, _) = Log::resume(dir.path(), "h", &at(23, 0)).unwrap();
+        log.append(&beat(), &at(23, 1)).unwrap();
+        drop(log);
+        let file = dir.path().join("h/2026-10/2026-10-23.jsonl");
+        let whole = fs::read_to_string(&file).unwrap();
+        fs::write(&file, whole.trim_end_matches('\n')).unwrap();
+
+        let (mut log, restart) = Log::resume(dir.path(), "h", &at(23, 2)).unwrap();
+        assert!(restart.is_none(), "the chain goes on");
+        log.append(&beat(), &at(23, 3)).unwrap();
+
+        let report = verify(&dir.path().join("h")).unwrap();
+        assert!(report.ok(), "{:?}", report.problems);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap().lines().count(),
+            2,
+            "and the record is still there"
+        );
     }
 
     #[test]
