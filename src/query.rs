@@ -682,6 +682,16 @@ pub fn build(
     window: Window,
     ignore: &[String],
 ) -> Result<Report> {
+    let span = dates(&window).len();
+    if span > MAX_DAYS {
+        bail!(
+            "the window {} is {span} days long, more than the {MAX_DAYS} a report \
+             covers; name a shorter one (a day file far outside the rest of the \
+             tree usually means a clock was wrong when it was written -- see \
+             `media-logger verify`)",
+            window.label
+        );
+    }
     let mut report = Report {
         hosts: hosts.to_vec(),
         levels: Vec::new(),
@@ -1380,22 +1390,50 @@ const MISSABLE: i64 = 300;
 /// How long a level must hold to count toward the sustained maximum.
 pub const SUSTAINED: i64 = 300;
 
+/// Longest window a report will draw: about ten years of days.
+///
+/// A window this long is almost always an accident -- typically a day file
+/// written while a machine's clock was wrong, which drags a whole-tree
+/// window back to wherever that clock stood. `build` refuses one outright.
+/// Drawing the first so many days and dropping the rest, as the renderer
+/// once did, cut off exactly the days that held the record.
+pub const MAX_DAYS: usize = 3700;
+
+/// The calendar days a window touches, first to last.
+///
+/// One enumeration for every view, so the calendar and the timeline cannot
+/// disagree about which days a report covers.
+pub fn dates(window: &Window) -> Vec<Date> {
+    let first = window.from.date();
+    // A window ending at midnight names the next day without covering any
+    // of it. Counting that day would invent an unrecorded one at the end of
+    // every report.
+    let last = window
+        .to
+        .checked_sub(JiffSpan::new().nanoseconds(1))
+        .map(|z| z.date())
+        .unwrap_or(window.to.date())
+        .max(first);
+    let mut out = Vec::new();
+    let mut date = first;
+    while date <= last {
+        out.push(date);
+        match date.tomorrow() {
+            Ok(next) => date = next,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
 /// Per-day summaries across the report's window.
 pub fn days(report: &Report, quiet: &crate::quiet::QuietHours) -> Result<Vec<DaySummary>> {
     let tz = report.window.from.time_zone().clone();
     let mut out = Vec::new();
-    let mut date = report.window.from.date();
-    let last = report.window.to.date();
 
-    while date <= last && out.len() < 3700 {
+    for date in dates(&report.window) {
         let start = date.to_zoned(tz.clone())?;
         let end = start.checked_add(JiffSpan::new().days(1))?;
-        // A window ending at midnight names the next day without covering
-        // any of it. Summarising that day would invent an unrecorded one at
-        // the end of every report.
-        if start >= report.window.to && report.window.to > report.window.from {
-            break;
-        }
 
         // Per host, then the loudest of them. A level is held by a
         // machine: pooling two machines' samples into one series lets each
@@ -1471,10 +1509,6 @@ pub fn days(report: &Report, quiet: &crate::quiet::QuietHours) -> Result<Vec<Day
             window_secs,
             by_host,
         });
-        match date.tomorrow() {
-            Ok(next) => date = next,
-            Err(_) => break,
-        }
     }
     Ok(out)
 }
@@ -2445,6 +2479,20 @@ mod tests {
         let mut other = one.clone();
         other.kind = "playback".to_owned();
         assert_eq!(sample_times(&other, &at, &TimeZone::UTC, None).len(), 1);
+    }
+
+    /// A window too long to draw is refused, never drawn in part: the part
+    /// that got cut was once the only part with anything in it.
+    #[test]
+    fn a_window_too_long_to_draw_is_refused() {
+        let dir = tree(&[20], "Track");
+        let hosts = ["h".to_owned()];
+        let long = parse_when("1970-01-01..2026-10-20", &now()).unwrap();
+        assert!(build(dir.path(), &hosts, long, &[]).is_err());
+
+        let ten_years = parse_when("2016-11-01..2026-10-20", &now()).unwrap();
+        let report = build(dir.path(), &hosts, ten_years, &[]).unwrap();
+        assert_eq!(report.spans.len(), 1, "a long window still sees its end");
     }
 
     /// A month is its whole span, and a month at the end of a range

@@ -175,26 +175,7 @@ fn quiet_seconds(span: &Span, quiet: &QuietHours) -> i64 {
 }
 
 fn days_in(report: &Report) -> Vec<Date> {
-    let mut days = Vec::new();
-    let mut d = report.window.from.date();
-    // A day window ends at midnight of the *next* day. Taking that date
-    // literally renders a trailing empty row for a day the window does not
-    // actually cover.
-    let last = report
-        .window
-        .to
-        .checked_sub(jiff::Span::new().seconds(1))
-        .map(|z| z.date())
-        .unwrap_or(report.window.to.date())
-        .max(report.window.from.date());
-    while d <= last && days.len() < 400 {
-        days.push(d);
-        match d.tomorrow() {
-            Ok(next) => d = next,
-            Err(_) => break,
-        }
-    }
-    days
+    crate::query::dates(&report.window)
 }
 
 fn players_in(report: &Report) -> Vec<String> {

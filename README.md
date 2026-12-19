@@ -148,7 +148,9 @@ instead, for when two reports have to be compared to each other. Every volume a
 report shows is on the slider's own scale — the cubic one the desktop, `wpctl`
 and a speaker's front panel all display — while the log keeps the linear gain
 PipeWire reported. The timeline is never suppressed; in
-HTML, clicking a day narrows the view to it.
+HTML, clicking a day narrows the view to it. A run of months no machine recorded is one
+labelled block rather than a grid of empty days. A window longer than about ten years is
+refused rather than drawn in part.
 
 A program that is not a media player is still recorded while it has an audio stream
 running, which is how Mixxx or a game gets into the log. But the daemon sees that a

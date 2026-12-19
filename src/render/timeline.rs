@@ -460,8 +460,8 @@ pub(super) fn timeline(report: &Report, quiet: &QuietHours, players: &[String]) 
             ));
         }
         o.push_str(&format!(
-            "<p class=\"muted\">{} not shown; every day in the window appears in \
-             the calendar above.</p>\n",
+            "<p class=\"muted\">{} not shown; every day in the window is accounted \
+             for in the calendar above.</p>\n",
             said.join(" and ")
         ));
     }

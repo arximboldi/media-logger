@@ -546,6 +546,139 @@ pub(super) fn footer_html(
 mod tests {
     use super::*;
 
+    /// A machine that boots with its hardware clock reset writes a day file
+    /// dated wherever that clock stood, and a whole-tree window then opens
+    /// there. The timeline drew only the window's first 400 days and so
+    /// stopped before any real playback, and the calendar drew every empty
+    /// month between.
+    #[test]
+    fn a_stray_early_day_does_not_hide_the_record() {
+        use crate::event::{Event, FullBeat, PlayerState, Track};
+        use jiff::tz::TimeZone;
+
+        let dir = tempfile::tempdir().unwrap();
+        let at = |y: i16, m: i8, d: i8, h: i8, s: i32| {
+            jiff::civil::date(y, m, d)
+                .at(h, 0, 0, 0)
+                .to_zoned(TimeZone::UTC)
+                .unwrap()
+                .checked_add(jiff::Span::new().seconds(s))
+                .unwrap()
+        };
+        let beat = |playing: bool| {
+            Event::Heartbeat(Box::new(FullBeat {
+                players: if playing {
+                    vec![PlayerState {
+                        player: "mpd".to_owned(),
+                        identity: None,
+                        status: "Playing".to_owned(),
+                        player_volume: Some(1.0),
+                        position_us: Some(0),
+                        track: Track {
+                            title: Some("Track".to_owned()),
+                            ..Track::default()
+                        },
+                    }]
+                } else {
+                    Vec::new()
+                },
+                streams: Vec::new(),
+                sink: None,
+                state: format!("{playing}"),
+                beats: 1,
+                since: String::new(),
+                every_s: None,
+            }))
+        };
+        // Ten minutes of playback, beating every twenty seconds.
+        let session = |log: &mut crate::log::Log, d: i8| {
+            for s in (0..600).step_by(20) {
+                log.append(&beat(true), &at(2026, 10, d, 20, s)).unwrap();
+            }
+        };
+        {
+            let (mut log, _) =
+                crate::log::Log::resume(dir.path(), "h", &at(2026, 10, 20, 20, 0)).unwrap();
+            session(&mut log, 20);
+        }
+        {
+            // Restarted with the clock reset a year and more back, which is
+            // then corrected.
+            let reset = at(2025, 1, 1, 1, 0);
+            let (mut log, _) = crate::log::Log::resume(dir.path(), "h", &reset).unwrap();
+            log.append(&beat(false), &reset).unwrap();
+            session(&mut log, 21);
+        }
+
+        let hosts = ["h".to_owned()];
+        let window =
+            crate::query::parse_when("2025-01-01..2026-10-21", &at(2026, 10, 22, 12, 0)).unwrap();
+        let integrity = crate::query::integrity(dir.path(), &hosts, &window).unwrap();
+        let report = crate::query::build(dir.path(), &hosts, window, &[]).unwrap();
+        let page = html(&report, &integrity, &QuietHours::default(), GainScale::Auto).unwrap();
+
+        assert!(page.contains("class=\"bar\""), "the playback is drawn");
+        assert!(
+            !page.contains("data-date=\"2025-06-15\""),
+            "a stretch of months with no record is not drawn day by day"
+        );
+        assert!(
+            page.contains("January 2025 – September 2026"),
+            "but it is named, so the reader sees what the window spans"
+        );
+    }
+
+    /// A month is collapsed only when nothing in it played. A single sample
+    /// of playback with no level has no duration and no peak, and its month
+    /// was folded into "no record" while the timeline drew it.
+    #[test]
+    fn a_month_with_any_playback_keeps_its_grid() {
+        use crate::event::{Event, FullBeat, PlayerState, Track};
+        use jiff::tz::TimeZone;
+
+        let dir = tempfile::tempdir().unwrap();
+        let noon = jiff::civil::date(2026, 3, 10)
+            .at(12, 0, 0, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap();
+        {
+            let (mut log, _) = crate::log::Log::resume(dir.path(), "h", &noon).unwrap();
+            let playing = PlayerState {
+                player: "mpd".to_owned(),
+                identity: None,
+                status: "Playing".to_owned(),
+                player_volume: None,
+                position_us: None,
+                track: Track::default(),
+            };
+            log.append(
+                &Event::Heartbeat(Box::new(FullBeat {
+                    streams: Vec::new(),
+                    players: vec![playing],
+                    sink: None,
+                    state: "one".to_owned(),
+                    beats: 1,
+                    since: String::new(),
+                    every_s: None,
+                })),
+                &noon,
+            )
+            .unwrap();
+        }
+
+        let hosts = ["h".to_owned()];
+        let window = crate::query::parse_when("2026-02-01..2026-03-31", &noon).unwrap();
+        let integrity = crate::query::integrity(dir.path(), &hosts, &window).unwrap();
+        let report = crate::query::build(dir.path(), &hosts, window, &[]).unwrap();
+        assert!(!report.spans.is_empty(), "the sample is playback");
+        let page = html(&report, &integrity, &QuietHours::default(), GainScale::Auto).unwrap();
+        assert!(page.contains("<caption>March 2026"), "its month is drawn");
+        assert!(
+            page.contains("<p>February 2026</p>"),
+            "the empty one is not"
+        );
+    }
+
     /// Forcing a theme has to set every token that following the system
     /// sets, the calendar's ramp included.
     ///
