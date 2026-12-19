@@ -520,6 +520,14 @@ pub(super) fn footer_html(
     for p in &integrity.problems() {
         o.push_str(&format!("<p class=\"flag\">{}</p>\n", esc(p)));
     }
+    let jumps = integrity.out_of_order();
+    if !jumps.is_empty() {
+        o.push_str(&format!("<p>{OUT_OF_ORDER}</p>\n<ul class=\"muted\">"));
+        for p in &jumps {
+            o.push_str(&format!("<li>{}</li>", esc(p)));
+        }
+        o.push_str("</ul>\n");
+    }
     o.push_str("<table><tbody>\n");
     for (host, span, state) in anchor_runs(integrity) {
         o.push_str(&format!(

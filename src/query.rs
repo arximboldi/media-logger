@@ -1623,6 +1623,7 @@ pub struct HostChain {
     pub host: String,
     pub ok: bool,
     pub lines: u64,
+    pub out_of_order: Vec<String>,
     pub problems: Vec<String>,
 }
 
@@ -1641,6 +1642,15 @@ impl Integrity {
             .flat_map(|c| c.problems.iter().map(|p| format!("{}: {p}", c.host)))
             .collect()
     }
+
+    /// Links that jump between day files against date order: a clock that
+    /// was wrong, not a break. See `log::VerifyReport::out_of_order`.
+    pub fn out_of_order(&self) -> Vec<String> {
+        self.chains
+            .iter()
+            .flat_map(|c| c.out_of_order.iter().map(|p| format!("{}: {p}", c.host)))
+            .collect()
+    }
 }
 
 pub fn integrity(logs_root: &Path, hosts: &[String], window: &Window) -> Result<Integrity> {
@@ -1656,6 +1666,7 @@ pub fn integrity(logs_root: &Path, hosts: &[String], window: &Window) -> Result<
             host: host.clone(),
             ok: report.ok(),
             lines: report.lines,
+            out_of_order: report.out_of_order,
             problems: report.problems,
         });
 

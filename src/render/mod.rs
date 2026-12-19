@@ -174,6 +174,11 @@ fn quiet_seconds(span: &Span, quiet: &QuietHours) -> i64 {
     total
 }
 
+/// What an out-of-order link means, said once for every document format.
+const OUT_OF_ORDER: &str = "Some lines were written while a clock was wrong, so they sit \
+     in a day file named for the wrong date. The chain still links them in the order \
+     they were written:";
+
 fn days_in(report: &Report) -> Vec<Date> {
     crate::query::dates(&report.window)
 }

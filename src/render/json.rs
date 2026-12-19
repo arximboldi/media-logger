@@ -57,6 +57,7 @@ pub(super) fn json(report: &Report, integrity: &Integrity, quiet: &QuietHours) -
             "chain_ok": integrity.ok(),
             "lines": integrity.lines(),
             "problems": integrity.problems(),
+            "out_of_order": integrity.out_of_order(),
             "anchors": integrity.anchors.iter()
                 .map(|(h, d, s)| serde_json::json!({"host": h, "date": d, "status": s}))
                 .collect::<Vec<_>>(),

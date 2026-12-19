@@ -243,6 +243,9 @@ pub(super) fn xlsx(
     for p in &integrity.problems() {
         put("Problem", p.clone())?;
     }
+    for p in &integrity.out_of_order() {
+        put("Out of date order", p.clone())?;
+    }
     for (host, span, state) in anchor_runs(integrity) {
         put(&format!("{host} {span}"), state)?;
     }

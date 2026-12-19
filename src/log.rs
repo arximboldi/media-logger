@@ -586,6 +586,14 @@ pub struct VerifyReport {
     pub files: usize,
     pub lines: u64,
     pub restarts: Vec<String>,
+    /// Links that hold but jump between files out of date order.
+    ///
+    /// Not a break: every line still hashes into exactly one successor. It
+    /// is what a wrong clock leaves behind -- lines written while it was
+    /// wrong land in a day file named for that wrong date -- and it is
+    /// reported because a reader comparing dates would otherwise find it on
+    /// their own and wonder what else was not said.
+    pub out_of_order: Vec<String>,
     pub problems: Vec<String>,
 }
 
@@ -595,56 +603,162 @@ impl VerifyReport {
     }
 }
 
-/// Walks a host tree and checks that every line hashes into the next.
+/// One line of a host tree, as `verify` needs it.
+struct Link {
+    file: usize,
+    /// One-based, as an editor counts.
+    n: usize,
+    hash: String,
+    /// `None` for a line that did not parse.
+    prev: Option<String>,
+    restart: bool,
+    ts: String,
+    /// Dated for a different day than the file it sits in.
+    misfiled: bool,
+}
+
+/// Checks that every line of a host tree hashes into the next.
+///
+/// The chain is followed by its links, not by file names. Day files are
+/// named by the clock that wrote them, so a clock that was wrong for a while
+/// files those lines under the wrong date, and reading in name order then
+/// reports a break where the chain is whole. What makes a chain whole is
+/// that every line names a predecessor that exists and no line has two
+/// successors: a deleted line leaves its successor pointing at nothing, an
+/// edited one leaves its successor pointing at a hash nothing has, and a
+/// forged run spliced in has to claim a line that already has a successor.
+///
+/// Following links alone would let lines be reordered or moved between files
+/// and still pass, so two rules every honest write keeps are checked too.
+/// Within one file a line follows the line just above it: the writer only
+/// appends, and coming back to a file always comes from another one. And a
+/// line sits in the file named for its own date, since the writer picks the
+/// file from the same clock reading it stamps. `rollover` is the exception,
+/// closing the old day with a time in the new one. A link that passes both
+/// and still jumps between files against date order is what a wrong clock
+/// leaves, and is reported as such rather than as a problem.
 ///
 /// A `chain_restart` line legitimately begins a new chain, so it is reported
-/// rather than treated as a break — the discontinuity is declared in-band, and
-/// an unexplained break is what matters.
+/// rather than treated as a break -- the discontinuity is declared in-band,
+/// and an unexplained break is what matters.
 pub fn verify(host_root: &Path) -> Result<VerifyReport> {
     let mut report = VerifyReport::default();
-    let mut expected = GENESIS.to_owned();
+    let files = day_files(host_root)?;
+    let names: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+    let mut links: Vec<Link> = Vec::new();
 
-    for path in day_files(host_root)? {
+    for (file, path) in files.iter().enumerate() {
         report.files += 1;
-        let data = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        let name = path.display().to_string();
-
-        for (n, raw) in data.split(|b| *b == b'\n').enumerate() {
+        let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        for (i, raw) in data.split(|b| *b == b'\n').enumerate() {
             if raw.is_empty() {
                 continue;
             }
             let line = std::str::from_utf8(raw)
-                .with_context(|| format!("{name}:{} is not UTF-8", n + 1))?;
-            let record: Record = match serde_json::from_str(line) {
-                Ok(record) => record,
-                Err(e) => {
-                    report
-                        .problems
-                        .push(format!("{name}:{}: unparseable ({e})", n + 1));
-                    continue;
-                }
-            };
-
-            if record.kind == "chain_restart" {
-                if record.prev != GENESIS {
-                    report
-                        .problems
-                        .push(format!("{name}:{}: chain_restart not at genesis", n + 1));
-                }
+                .with_context(|| format!("{}:{} is not UTF-8", names[file], i + 1))?;
+            let record = serde_json::from_str::<Record>(line);
+            if let Err(e) = &record {
                 report
-                    .restarts
-                    .push(format!("{name}:{} at {}", n + 1, record.ts));
-            } else if record.prev != expected {
-                report.problems.push(format!(
-                    "{name}:{}: chain broken (expected prev {}, found {})",
-                    n + 1,
-                    &expected[..16],
-                    &record.prev[..record.prev.len().min(16)]
-                ));
+                    .problems
+                    .push(format!("{}:{}: unparseable ({e})", names[file], i + 1));
             }
+            let record = record.ok();
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let misfiled = record
+                .as_ref()
+                .is_some_and(|r| r.kind != "rollover" && r.ts.get(..10) != Some(stem));
+            links.push(Link {
+                misfiled,
+                file,
+                n: i + 1,
+                hash: hash_line(line),
+                prev: record.as_ref().map(|r| r.prev.clone()),
+                restart: record.as_ref().is_some_and(|r| r.kind == "chain_restart"),
+                ts: record.as_ref().map(|r| r.ts.clone()).unwrap_or_default(),
+            });
+            if record.is_some() {
+                report.lines += 1;
+            }
+        }
+    }
 
-            expected = hash_line(line);
-            report.lines += 1;
+    let at = |l: &Link| format!("{}:{}", names[l.file], l.n);
+    // Every line carries its predecessor's hash and its own timestamp, so
+    // two identical lines can only be a copy.
+    let mut by_hash: std::collections::HashMap<&str, usize> = Default::default();
+    let mut duplicate = vec![false; links.len()];
+    for (i, link) in links.iter().enumerate() {
+        if let Some(first) = by_hash.insert(link.hash.as_str(), i) {
+            report
+                .problems
+                .push(format!("{}: duplicate of {}", at(link), at(&links[first])));
+            by_hash.insert(link.hash.as_str(), first);
+            duplicate[i] = true;
+        }
+    }
+    let mut successor: Vec<Option<usize>> = vec![None; links.len()];
+
+    for (i, link) in links.iter().enumerate() {
+        if link.misfiled {
+            report.problems.push(format!(
+                "{}: dated {}, in a file for another day",
+                at(link),
+                link.ts
+            ));
+        }
+        // Already reported, and its links are its original's.
+        if duplicate[i] {
+            continue;
+        }
+        let Some(prev) = &link.prev else { continue };
+        if link.restart {
+            if prev != GENESIS {
+                report
+                    .problems
+                    .push(format!("{}: chain_restart not at genesis", at(link)));
+            }
+            report.restarts.push(format!("{} at {}", at(link), link.ts));
+            continue;
+        }
+        // A tree that predates `chain_restart` opens at genesis undeclared.
+        if i == 0 && prev == GENESIS {
+            continue;
+        }
+        let Some(&before) = by_hash.get(prev.as_str()) else {
+            report.problems.push(format!(
+                "{}: chain broken (prev {} is no line in the tree)",
+                at(link),
+                &prev[..prev.len().min(16)]
+            ));
+            continue;
+        };
+        if let Some(other) = successor[before] {
+            report.problems.push(format!(
+                "{}: chain forks (it and {} both follow {})",
+                at(link),
+                at(&links[other]),
+                at(&links[before])
+            ));
+            continue;
+        }
+        successor[before] = Some(i);
+        if i.checked_sub(1) == Some(before) {
+            continue;
+        }
+        if links[before].file == link.file {
+            report.problems.push(format!(
+                "{}: follows {}, which is not the line above it",
+                at(link),
+                at(&links[before])
+            ));
+        } else {
+            report.out_of_order.push(format!(
+                "{} ({}) follows {} ({})",
+                at(link),
+                link.ts,
+                at(&links[before]),
+                links[before].ts
+            ));
         }
     }
 
@@ -830,6 +944,87 @@ mod tests {
 
         let report = verify(&dir.path().join("h")).unwrap();
         assert!(!report.ok(), "deleting a whole day must break the chain");
+    }
+
+    /// A machine that boots with its clock reset writes into a day file
+    /// named for that wrong date until the clock is corrected. Read in name
+    /// order that file sits years before the rest, and was reported as two
+    /// breaks in a chain that is whole.
+    #[test]
+    fn a_wrong_clock_reorders_the_files_without_breaking_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::resume(dir.path(), "h", &at(22, 0)).unwrap();
+        log.append(&beat(), &at(22, 1)).unwrap();
+        let reset = jiff::civil::date(2025, 1, 1)
+            .at(1, 0, 0, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap();
+        log.append(&beat(), &reset).unwrap();
+        log.append(&beat(), &at(22, 2)).unwrap();
+        drop(log);
+
+        let report = verify(&dir.path().join("h")).unwrap();
+        assert!(report.ok(), "{:?}", report.problems);
+        assert_eq!(
+            report.out_of_order.len(),
+            2,
+            "into the stray file and back out: {:?}",
+            report.out_of_order
+        );
+
+        // Following links must not make a copy pass for a record. A copy
+        // is a duplicate; an altered copy claims a predecessor that already
+        // has a successor, which is a fork.
+        let stray = dir.path().join("h/2025-01/2025-01-01.jsonl");
+        let copy = dir.path().join("h/2025-01/2025-01-02.jsonl");
+        fs::copy(&stray, &copy).unwrap();
+        let report = verify(&dir.path().join("h")).unwrap();
+        assert!(
+            report.problems.iter().any(|p| p.contains("duplicate")),
+            "{:?}",
+            report.problems
+        );
+        let altered = fs::read_to_string(&stray)
+            .unwrap()
+            .replace("\"state\":\"test\"", "\"state\":\"forged\"");
+        fs::write(&copy, altered).unwrap();
+        let report = verify(&dir.path().join("h")).unwrap();
+        assert!(
+            report.problems.iter().any(|p| p.contains("forks")),
+            "{:?}",
+            report.problems
+        );
+    }
+
+    /// Following links must not excuse lines that were moved: within a file
+    /// the writer only appends, and it files every line under its own date.
+    #[test]
+    fn moved_lines_are_still_problems() {
+        let dir = tempfile::tempdir().unwrap();
+        populate(dir.path(), 22, 4);
+        let file = dir.path().join("h/2026-10/2026-10-22.jsonl");
+        let lines: Vec<String> = fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+
+        let mut swapped = lines.clone();
+        swapped.swap(2, 3);
+        fs::write(&file, swapped.join("\n") + "\n").unwrap();
+        assert!(!verify(&dir.path().join("h")).unwrap().ok(), "a swap");
+
+        // The last two lines moved into a file for another day.
+        fs::write(&file, lines[..3].join("\n") + "\n").unwrap();
+        let elsewhere = dir.path().join("h/2026-11/2026-11-01.jsonl");
+        fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        fs::write(&elsewhere, lines[3..].join("\n") + "\n").unwrap();
+        let report = verify(&dir.path().join("h")).unwrap();
+        assert!(
+            report.problems.iter().any(|p| p.contains("another day")),
+            "{:?}",
+            report.problems
+        );
     }
 
     #[test]

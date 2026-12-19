@@ -515,6 +515,16 @@ an entire inconvenient day; a continuous chain does.
 Each append is `fsync`'d. A hole torn in the chain by a power cut is
 indistinguishable from tampering, and that is not a conversation worth having.
 
+Verification follows the links, not the file names. A day file is named by
+the clock that wrote it, so lines written while a clock was wrong sit in a
+file for the wrong date, and reading in name order reports a break where the
+chain is whole. The chain is whole when every line names a predecessor that
+exists, no two lines are identical, and no line has two successors: deletion
+and editing leave a predecessor that does not exist, and a spliced-in copy has
+to claim a line that already has a successor. Links that jump between files
+against date order are listed as *out of date order*, in `verify` and in every
+report's footer, because a reader comparing dates would find them anyway.
+
 ### Anchoring
 
 Daily, at rollover, the chain head is timestamped under RFC 3161. Only a 70-byte
@@ -682,6 +692,7 @@ requires a separate `verify` run to be trusted will be circulated without one.
 | A switch in the corner, light or dark | Reading the page the other way round meant changing what the machine or the browser prefers, which is a lot of ceremony for a look. Untouched it follows the machine, as the page always has, and the button draws whichever way that resolved; the first click pins the other one. Which glyph shows is decided in css, by the same three selectors the themes already needed, because only css knows what the machine resolved to and the button has to be right before any script runs. It is fixed to the window rather than placed in the report, so it is not part of what gets printed — and `@media print` makes sure of it. |
 | A token is copied into the tree, never renamed into it | `rename(2)` cannot cross a mount point, and the scratch directory is the one `StateDirectory=` makes, which systemd bind-mounts into the unit's own namespace — the same disk, a different mount. Every stamp was granted, verified, and then dropped with `EXDEV`, hourly, for every pending day, visible only in the journal. The rename was wrong about where the tree is rather than about systemd: a log tree on another disk, which is an ordinary thing to want, failed identically. Copied to `<token>.part` beside the day file and renamed within that directory, so the move is still atomic and a reader still sees a whole token or none. |
 | A pending day says how long it has been pending | "Not yet stamped" reads the same after an hour offline and after a fortnight broken, and it said exactly that for three days while every stamp was being granted and thrown away. Both readers now carry the duration: `verify` per day and in its summary, the report footer on the oldest day of each run, since a run groups days that say the same thing. Measured from the end of the day it covers rather than the file's mtime, which a replicated tree rewrites. No threshold and no word for "too long" — the number grows, which is the whole of what needs saying. |
+| Verify by following links, not file order | A wrong clock files lines under the wrong date. On 2026-12-05 one host booted with its clock at 2025-01-01, and name-order verification called its intact chain broken. Fork and duplicate checks keep a copied run from passing; requiring links inside a file to join adjacent lines, and every line but `rollover` to sit in the file for its own date, keeps reordered or moved lines from passing. |
 | Refuse a window over ~10 years; collapse months with no record | Both renderers once capped the days they drew, silently, and a window opening at a stray early day showed only its empty start. Refusing is visible; a run of unrecorded months is one labelled block, so a long window costs no scrolling and hides nothing. |
 | Create a missing `<logs-root>`, and record it | A Syncthing folder is a plain directory with no mount step to race, so refusing would only mean a machine silently logs nothing. The risk worth guarding is a *silent* fresh start, which `chain_restart` already covers. |
 

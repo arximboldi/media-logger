@@ -64,7 +64,9 @@ media-logger --root ~/logs verify
 `--root` can also come from `MEDIA_LOGGER_ROOT`, and the host name from
 `MEDIA_LOGGER_HOST`. A missing root is created; whenever a chain begins without a
 predecessor the first line is a `chain_restart` naming the reason, so `verify` reports a
-declared discontinuity rather than corruption.
+declared discontinuity rather than corruption. `verify` follows the hash links rather than
+the file names, so lines a wrong clock filed under the wrong date are listed as *out of
+date order* instead of breaking the chain.
 
 ### Layout
 

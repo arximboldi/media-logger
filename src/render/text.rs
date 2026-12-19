@@ -330,6 +330,12 @@ pub(super) fn footer_text(
     for p in &integrity.problems() {
         o.push_str(&format!("  PROBLEM: {p}\n"));
     }
+    if !integrity.out_of_order().is_empty() {
+        o.push_str(&format!("  {OUT_OF_ORDER}\n"));
+    }
+    for p in &integrity.out_of_order() {
+        o.push_str(&format!("    {p}\n"));
+    }
     for (host, span, state) in anchor_runs(integrity) {
         o.push_str(&format!("  {host}  {span}: {state}\n"));
     }

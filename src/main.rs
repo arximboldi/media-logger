@@ -275,6 +275,9 @@ fn verify(root: &std::path::Path, hosts: &[String]) -> Result<()> {
         for restart in &report.restarts {
             o.push_str(&format!("  chain restart: {restart}\n"));
         }
+        for jump in &report.out_of_order {
+            o.push_str(&format!("  out of date order: {jump}\n"));
+        }
         for problem in &report.problems {
             o.push_str(&format!("  PROBLEM: {problem}\n"));
         }
