@@ -525,6 +525,13 @@ to claim a line that already has a successor. Links that jump between files
 against date order are listed as *out of date order*, in `verify` and in every
 report's footer, because a reader comparing dates would find them anyway.
 
+The daemon resumes from the file the chain actually ends in — the one whose
+last line nothing follows — not the newest by name. A clock that ran ahead
+leaves a file named for a date still to come, and resuming from it after the
+writer had moved on would fork the chain on every restart. Since that need not
+be the file it writes next, the file it is about to append to has its torn
+tail, if any, repaired first; that file is today's, and never yet stamped.
+
 ### Anchoring
 
 Daily, at rollover, the chain head is timestamped under RFC 3161. Only a 70-byte

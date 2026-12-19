@@ -147,7 +147,7 @@ impl Log {
 
         let mut head = GENESIS.to_owned();
         if restart.is_none() {
-            match latest_day_file(&host_root)? {
+            match tip_file(&host_root)? {
                 None => {
                     restart = Some(Restart {
                         reason: RestartReason::EmptyTree,
@@ -222,6 +222,14 @@ impl Log {
             .with_context(|| format!("creating month directory {}", parent.display()))?;
 
         let lines = if path.exists() {
+            // A crash during this file's last write leaves a torn line, and
+            // the file the chain ends in need not be this one -- a crash on
+            // a day's first write leaves the chain ending in the day before,
+            // which is the only file resume repairs. Appending after a torn
+            // line would fuse it with the next into one unreadable line.
+            // This is today's file, never yet stamped, so cutting what was
+            // never finished alters nothing anyone has vouched for.
+            recover_tail(&path)?;
             count_lines(&path)?
         } else {
             0
@@ -513,8 +521,51 @@ pub fn day_files(host_root: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-fn latest_day_file(host_root: &Path) -> Result<Option<PathBuf>> {
-    Ok(day_files(host_root)?.pop())
+/// The day file the chain ends in: the one whose last line nothing follows.
+///
+/// Usually the newest by name, but not after a clock that ran ahead. Its
+/// lines sit in a file named for a date still to come, which stays the
+/// newest by name long after the writer has moved on. Resuming from it
+/// would give its last line a second successor, a fork, on every restart.
+///
+/// Only last lines are candidates, since the last write to any file is its
+/// last line. A crash tears only the file being written, so a line that
+/// does not parse is set aside here, and `recover_tail` repairs it in
+/// whichever file is chosen. Where several files end unfollowed -- a chain
+/// that restarted -- the newest by name wins, as it always did.
+fn tip_file(host_root: &Path) -> Result<Option<PathBuf>> {
+    #[derive(serde::Deserialize)]
+    struct Prev {
+        prev: String,
+    }
+
+    let files = day_files(host_root)?;
+    if files.len() <= 1 {
+        return Ok(files.into_iter().next());
+    }
+    let mut last = Vec::with_capacity(files.len());
+    let mut followed = std::collections::HashSet::new();
+    for path in &files {
+        let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut tail = None;
+        for raw in data.split(|b| *b == b'\n') {
+            if let Ok(line) = serde_json::from_slice::<Prev>(raw) {
+                followed.insert(line.prev);
+                tail = Some(raw);
+            }
+        }
+        last.push(
+            tail.and_then(|raw| std::str::from_utf8(raw).ok())
+                .map(hash_line),
+        );
+    }
+    let unfollowed = files
+        .iter()
+        .zip(&last)
+        .rev()
+        .find(|(_, hash)| hash.as_ref().is_some_and(|h| !followed.contains(h)))
+        .map(|(path, _)| path.clone());
+    Ok(unfollowed.or_else(|| files.last().cloned()))
 }
 
 /// `YYYY-MM-DD.jsonl`
@@ -1025,6 +1076,51 @@ mod tests {
             "{:?}",
             report.problems
         );
+    }
+
+    /// A clock that ran ahead leaves a file named for a date still to come.
+    /// Once the writer has moved on, resuming from that file would fork the
+    /// chain on every restart.
+    #[test]
+    fn resume_continues_where_the_chain_ends_not_the_newest_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let ahead = jiff::civil::date(2027, 6, 1)
+            .at(1, 0, 0, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap();
+        // Stopped while ahead, then restarted twice with the clock set.
+        populate(dir.path(), 22, 2);
+        Log::resume(dir.path(), "h", &ahead)
+            .unwrap()
+            .0
+            .append(&beat(), &ahead)
+            .unwrap();
+        for hour in [3, 4] {
+            let (mut log, _) = Log::resume(dir.path(), "h", &at(22, hour)).unwrap();
+            log.append(&beat(), &at(22, hour)).unwrap();
+        }
+
+        let report = verify(&dir.path().join("h")).unwrap();
+        assert!(report.ok(), "{:?}", report.problems);
+    }
+
+    /// A crash during the first write of a day leaves that day's file
+    /// holding only a torn line. The chain ends in the day before, so that is
+    /// where resume looks, and the next line was appended to the torn one --
+    /// one unreadable line made of two.
+    #[test]
+    fn a_torn_first_line_of_the_day_is_repaired_before_appending() {
+        let dir = tempfile::tempdir().unwrap();
+        populate(dir.path(), 22, 3);
+        let torn = dir.path().join("h/2026-10/2026-10-23.jsonl");
+        fs::write(&torn, "{\"v\":1,\"ts\":\"2026-10-23T0").unwrap();
+
+        let (mut log, restart) = Log::resume(dir.path(), "h", &at(23, 0)).unwrap();
+        assert!(restart.is_none(), "the chain is intact up to the crash");
+        log.append(&beat(), &at(23, 1)).unwrap();
+
+        let report = verify(&dir.path().join("h")).unwrap();
+        assert!(report.ok(), "{:?}", report.problems);
     }
 
     #[test]
