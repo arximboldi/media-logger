@@ -164,6 +164,8 @@ fn parse_stream(object: &Value, objects: &[Value]) -> Option<Sending> {
             .and_then(|v| v.iter().filter_map(Value::as_f64).max_by(f64::total_cmp)),
         // Not something the graph can say: a meter has to listen.
         sounding: None,
+        // Which stream this is, to the graph and to its meter.
+        serial: Some(serial),
     };
     Some(Sending {
         stream,
@@ -356,6 +358,8 @@ mod tests {
         assert_eq!(s.media.as_deref(), Some("main out"));
         // The loudest channel, as the sink's own reading is taken.
         assert_eq!(s.volume, Some(0.857375));
+        // Logged, so a reading can be put back with the stream it is of.
+        assert_eq!(s.serial, Some(4410));
     }
 
     /// A node stays in the graph while its program is open and silent.

@@ -1165,21 +1165,55 @@ fn beats_ahead(
 /// A beat's streams, each with the reading of the interval after it: the
 /// next beat's, for the same stream.
 ///
-/// Where the next beat has no word -- the stream had ended by then, or
-/// there is no next beat the daemon ran on into, or its meter had not yet
-/// heard anything -- the stream's own reading stands. It was sounding, or
-/// not, up to here; that is the most that is known of the moments after.
+/// The same stream is the one with the same serial. Where the log has none
+/// to go by -- lines written before it kept them, or a run whose program
+/// swapped a stream for an identical one partway -- it is the one that
+/// looks the same: program, process and title, taken in order, so that two
+/// alike are paired off one to one and neither borrows the other's reading.
+///
+/// Where the next beat has the stream and did not hear it, the interval is
+/// unmeasured: a reading from before it says nothing about it, and a report
+/// that counted it would be counting sound nobody heard. Where the next
+/// beat does not have the stream at all -- it ended in the interval, or
+/// there is no next beat the daemon ran on into -- this is the stream's
+/// last sample, and its own reading stands. That reading is what the
+/// interval before it held, which is what a span ending here measures.
 fn forward(own: &[Stream], next: Option<&[Stream]>) -> Vec<Stream> {
+    let next = next.unwrap_or_default();
+    let mut paired: Vec<Option<usize>> = vec![None; own.len()];
+    let mut taken = vec![false; next.len()];
+    for (i, s) in own.iter().enumerate() {
+        let Some(serial) = s.serial else { continue };
+        if let Some(j) = (0..next.len()).find(|&j| !taken[j] && next[j].serial == Some(serial)) {
+            paired[i] = Some(j);
+            taken[j] = true;
+        }
+    }
+    for (i, s) in own.iter().enumerate() {
+        if paired[i].is_some() {
+            continue;
+        }
+        let alike = |n: &Stream| {
+            n.app == s.app
+                && n.pid == s.pid
+                && n.binary == s.binary
+                && n.media == s.media
+                // Two serials that differ are two streams.
+                && (n.serial.is_none() || s.serial.is_none() || n.serial == s.serial)
+        };
+        if let Some(j) = (0..next.len()).find(|&j| !taken[j] && alike(&next[j])) {
+            paired[i] = Some(j);
+            taken[j] = true;
+        }
+    }
     own.iter()
-        .map(|s| {
-            let later = next.and_then(|next| {
-                next.iter()
-                    .find(|n| n.app == s.app && n.pid == s.pid && n.binary == s.binary)
-            });
-            Stream {
-                sounding: later.and_then(|n| n.sounding).or(s.sounding),
-                ..s.clone()
-            }
+        .zip(paired)
+        .map(|(s, j)| Stream {
+            sounding: match j {
+                Some(j) => next[j].sounding,
+                None => s.sounding,
+            },
+            ..s.clone()
         })
         .collect()
 }
@@ -2084,6 +2118,7 @@ mod tests {
             media: Some("main out".to_owned()),
             volume: Some(0.5),
             sounding: Some(true),
+            serial: None,
         }];
         let merged = heard(&[], &streams, &Hearing::default()).0;
         assert_eq!(merged.len(), 1);
@@ -2107,6 +2142,7 @@ mod tests {
             media: None,
             volume: None,
             sounding: Some(true),
+            serial: None,
         }];
         let player = PlayerState {
             player: "mpd".to_owned(),
@@ -2142,6 +2178,7 @@ mod tests {
             media: Some("Playback Stream".to_owned()),
             volume: None,
             sounding: Some(true),
+            serial: None,
         };
         let mut at = clock(1, 0, 0);
         while at <= clock(1, 10, 0) {
@@ -2200,6 +2237,7 @@ mod tests {
             media: None,
             volume: None,
             sounding,
+            serial: None,
         };
         let mut at = clock(1, 0, 0);
         while at <= clock(1, 10, 0) {
@@ -2262,6 +2300,7 @@ mod tests {
             media: None,
             volume: None,
             sounding,
+            serial: None,
         };
         // First seen at 20:00:00, so not yet measured; heard over the
         // twenty seconds to 20:00:20; silent over each interval after.
@@ -2328,6 +2367,7 @@ mod tests {
             media: None,
             volume: None,
             sounding,
+            serial: None,
         };
         // One line for 20:00:00 to 20:00:40, all heard; silent after.
         for (s, sounding) in [
@@ -2374,6 +2414,7 @@ mod tests {
                     media: None,
                     volume: None,
                     sounding: None,
+                    serial: None,
                 }],
                 None,
                 "fp".to_owned(),
@@ -2401,6 +2442,7 @@ mod tests {
             media: None,
             volume: None,
             sounding: Some(true),
+            serial: None,
         };
         let player = |name: &str, identity: &str, status: &str| PlayerState {
             player: name.to_owned(),
@@ -2544,6 +2586,7 @@ mod tests {
             media: None,
             volume: None,
             sounding: Some(true),
+            serial: None,
         };
         assert!(sound_of(&stream, &nori));
     }
@@ -3330,6 +3373,149 @@ mod tests {
             report.standing("h", &clock(20, 10, 30)),
             Standing::Unrecorded
         );
+    }
+
+    fn stream_readings(readings: &[Option<bool>]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::resume(dir.path(), "h", &clock(20, 0, 0)).unwrap();
+        for (i, &sounding) in readings.iter().enumerate() {
+            let at = clock(20, 0, 0)
+                .checked_add(JiffSpan::new().seconds(20 * i as i64))
+                .unwrap();
+            let streams = vec![crate::event::Stream {
+                app: "Mixxx".into(),
+                binary: Some("mixxx".into()),
+                pid: Some(7),
+                media: None,
+                volume: None,
+                sounding,
+                serial: None,
+            }];
+            let state = fingerprint(&[], &streams, &None);
+            log.beat(
+                Vec::new(),
+                streams,
+                None,
+                state,
+                std::time::Duration::from_secs(20),
+                &at,
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn an_instant_discloses_an_unmeasured_stream() {
+        let dir = stream_readings(&[None, None, None, None]);
+        let window = parse_when("2026-10-20T20:00:30", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
+        assert_eq!(report.at_start[0].1.unmeasured.len(), 1);
+        assert!(
+            report.unmeasured.iter().any(|(app, _)| app == "Mixxx"),
+            "the omission should be visible in the report"
+        );
+    }
+
+    #[test]
+    fn a_positive_peak_does_not_claim_the_following_silent_interval() {
+        // At :20 sound was heard since :00. At :40 the meter confirms
+        // there was no sound between :20 and :40.
+        let dir = stream_readings(&[None, Some(true), Some(false)]);
+        let window = parse_when("2026-10-20T20:00:30", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
+        assert_eq!(report.standing("h", &clock(20, 0, 30)), Standing::Running);
+        assert!(
+            report.at_start[0].1.playing().is_empty(),
+            "the meter confirmed silence at :30"
+        );
+    }
+
+    #[test]
+    fn a_silent_tab_does_not_hide_a_second_sounding_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::resume(dir.path(), "h", &clock(20, 0, 0)).unwrap();
+        let tab = |media: &str, sounding| crate::event::Stream {
+            app: "Browser".into(),
+            binary: Some("browser".into()),
+            pid: Some(7),
+            media: Some(media.into()),
+            volume: None,
+            sounding,
+            serial: None,
+        };
+        for s in [0, 20, 40] {
+            let streams = vec![
+                tab("silent tab", (s > 0).then_some(false)),
+                tab("call", (s > 0).then_some(true)),
+            ];
+            let state = fingerprint(&[], &streams, &None);
+            log.beat(
+                Vec::new(),
+                streams,
+                None,
+                state,
+                std::time::Duration::from_secs(20),
+                &clock(20, 0, s),
+            )
+            .unwrap();
+        }
+        drop(log);
+        let window = parse_when("2026-10-20T20:00:10", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
+        assert_eq!(report.at_start[0].1.playing().len(), 1);
+    }
+
+    /// A call in a tab: two streams from one process with one title, one
+    /// sounding and one not. Nothing but the serial tells them
+    /// apart, and taken in order they would trade readings -- the call
+    /// opened first, and is first at :00 but second at :20.
+    #[test]
+    fn two_alike_streams_are_told_apart_by_serial() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::resume(dir.path(), "h", &clock(20, 0, 0)).unwrap();
+        let tab = |serial, sounding| crate::event::Stream {
+            app: "Zen".into(),
+            binary: Some("zen".into()),
+            pid: Some(7),
+            media: Some("Meet - abc".into()),
+            volume: None,
+            sounding,
+            serial: Some(serial),
+        };
+        let beats = [
+            (0, vec![tab(9, None)]),
+            (20, vec![tab(4, None), tab(9, Some(true))]),
+            (40, vec![tab(4, Some(false)), tab(9, Some(true))]),
+        ];
+        for (s, streams) in beats {
+            let state = fingerprint(&[], &streams, &None);
+            log.beat(
+                Vec::new(),
+                streams,
+                None,
+                state,
+                std::time::Duration::from_secs(20),
+                &clock(20, 0, s),
+            )
+            .unwrap();
+        }
+        drop(log);
+        let window = parse_when("2026-10-20T20:00:10", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
+        assert_eq!(report.at_start[0].1.playing().len(), 1, "the call");
+        let window = parse_when("2026-10-20T20:00:30", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
+        assert_eq!(report.at_start[0].1.playing().len(), 1, "and only the call");
+    }
+
+    #[test]
+    fn a_failed_meter_reading_does_not_repeat_an_earlier_peak() {
+        let dir = stream_readings(&[None, Some(true), None, Some(false)]);
+        let window = parse_when("2026-10-20T20:00:30", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
+        assert!(report.at_start[0].1.playing().is_empty());
+        assert_eq!(report.unmeasured, [("Mixxx".to_owned(), 0)]);
     }
 
     /// A window too long to draw is refused, never drawn in part: the part

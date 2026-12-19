@@ -192,7 +192,7 @@ opposing reading would pick at.
 | `type` | Emitted when | Key fields |
 | --- | --- | --- |
 | `playback` | Track, status, or volume changes | `player`, `status`, `track`, `player_volume`, `sink` |
-| `heartbeat` | Every 20s; a run of unchanged beats is one line, rewritten | `players[]` (empty when idle), `streams[]` (each with `sounding` once measured), `sink`, `state`, `beats`, `since`, `every_s` |
+| `heartbeat` | Every 20s; a run of unchanged beats is one line, rewritten | `players[]` (empty when idle), `streams[]` (each with its `serial`, and `sounding` once measured), `sink`, `state`, `beats`, `since`, `every_s` |
 | `player_appeared` / `player_gone` | Bus name acquired / lost | `player`, `bus_name` |
 | `sink_changed` | A sample differs from the previous one | `sink`, `previous`. Timestamp is **detection** time, not occurrence — see below |
 | `daemon_start` / `daemon_stop` | Service lifecycle | `version`, `reason` |
@@ -492,10 +492,24 @@ beat's fingerprint, so a stream falling silent ends a run.
   run's last beat it is the next line's, where the daemon ran on into it
   with nothing between that ends watching. Read the other way, a stream
   heard up to 20:00:20 and silent after was "playing" at 20:00:30. Where
-  there is no next word — the stream ended, or the daemon stopped — the
-  stream's own reading stands. A stream's first beat is measured this way
-  too. To have that next beat, a report reads past the end of its window to
-  the first heartbeat, not just the first line.
+  the next beat has the stream but did not hear it — its meter failed, or
+  was not linked — the interval is unmeasured: an earlier reading is not
+  evidence about it. Where the next beat does not have the stream at all —
+  it ended, or the daemon stopped — this is the stream's last sample, and
+  its own reading stands: it is what the interval before held, which is
+  what a span ending there measures. A stream's first beat is measured this
+  way too. To have that next beat, a report reads past the end of its
+  window to the first heartbeat, not just the first line.
+- **Each reading is put back with its own stream.** A call in a browser tab
+  can open two streams from one process under one title — the logs hold
+  Meet and Teams calls that did — and one may sound while the other does
+  not. Each is logged with its PipeWire `object.serial`, which is
+  what its meter is keyed by, and a report pairs a beat's streams with the
+  next beat's by serial. Without one — or where a program swapped a stream
+  for an identical one partway through a run, which the run's line does not
+  show — streams that look alike are paired off one to one in order. The
+  serial is not part of the fingerprint: a stream reopened as it was has not
+  changed what was playing.
 - **Believed only against the graph as it is.** When `pw-dump` fails, the
   last sink and streams are kept but not the last word on what feeds each
   meter, so no reading is believed that beat.
@@ -505,8 +519,8 @@ measured`, the default). One heard to be silent is never playback. One never
 measured is left out but totalled per program, and every format says how
 long each program held a stream open that the logger did not listen to — a
 program seen at a single beat as "one sample", and, asked about a moment,
-which programs had one open then — and that `--streams all` counts them — so leaving them out does not leave a
-silence where an evening of Mixxx was.
+which programs had one open then — and that `--streams all` counts them,
+so leaving them out does not leave a silence where an evening of Mixxx was.
 
 **1. Volume scale.** PipeWire's `channelVolumes` is *linear gain*; every UI
 displays a *cubic* scale. They agree only at unity, which is why the discrepancy

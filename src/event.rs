@@ -218,6 +218,16 @@ pub struct Stream {
     /// a night nothing played.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sounding: Option<bool>,
+    /// PipeWire's `object.serial` for the stream: which one it is, where a
+    /// program has several that look alike. A call in a browser tab can
+    /// open two streams with the same program, process and tab title, and
+    /// one may sound while the other does not; a reading belongs to one of
+    /// them, and only this says which.
+    ///
+    /// Not part of a run's identity: a program that closes a stream and
+    /// opens an identical one has not changed what was playing.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub serial: Option<u64>,
 }
 
 impl Stream {

@@ -681,6 +681,7 @@ impl Session {
                 // As a daemon that listens records it: the demo's programs
                 // are playing, not merely open.
                 sounding: Some(true),
+                serial: None,
             }));
         }
         if self.cuts.is_empty() {
