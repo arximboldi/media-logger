@@ -499,7 +499,9 @@ beat's fingerprint, so a stream falling silent ends a run.
   its own reading stands: it is what the interval before held, which is
   what a span ending there measures. A stream's first beat is measured this
   way too. To have that next beat, a report reads past the end of its
-  window to the first heartbeat, not just the first line.
+  window as far as the first heartbeat after its last line, not just the
+  first line past it — and not to the first heartbeat stamped past it,
+  which a clock set back can put before the window's own lines.
 - **Each reading is put back with its own stream.** A call in a browser tab
   can open two streams from one process under one title — the logs hold
   Meet and Teams calls that did — and one may sound while the other does
@@ -620,11 +622,13 @@ clock never confirmed. Reports treat it as the end of a stretch of recording,
 so the wait shows as time with no record however short it was, from the
 moment it began. A report whose window ends inside the wait still reads that
 line, though it is stamped after the window and possibly in the next day's
-file, because it is the only line that says the moment went unrecorded. A
-line stamped after the window ends the reading only in a file that can follow
-the window's: an earlier day's file can hold one stamped later, written by a
-clock that was corrected while that file was still open. Nothing seen playing before a wait carries past it, not even into
-the opening state of a window that starts at the restart. Only startup is
+file, because it is the only line that says the moment went unrecorded. The
+reading ends at the first heartbeat after the last line stamped inside the
+window, not at the first one stamped past it: a clock set back at a restart
+leaves the lines written before it stamped later than those after, in an
+earlier day's file or in the same one, and the window's own lines can follow
+them. Nothing seen playing before a wait carries past it, not even into the
+opening state of a window that starts at the restart. Only startup is
 guarded: a running clock has already been set.
 
 The daemon resumes from the file the chain actually ends in — the one whose

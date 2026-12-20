@@ -1226,12 +1226,12 @@ fn forward(own: &[Stream], next: Option<&[Stream]>) -> Vec<Stream> {
 ///
 /// One day of lead-in is enough to find the state in force: a full beat
 /// lands at least once a minute whenever the daemon runs, so only a gap
-/// longer than a day leaves the opening state genuinely unknown. And one
-/// line past the end, no more: the open run is rewritten in place, so the
-/// first line stamped after the window may be the one that describes it.
-/// And on past it to the first heartbeat, if that line was not one: a
-/// meter's reading is about the interval before its beat, so what a stream
-/// was doing as the window closed is the next beat's to say. On the way it
+/// longer than a day leaves the opening state genuinely unknown. And past
+/// the end as far as the first heartbeat after the window's last line, no
+/// further: the open run is rewritten in place, so the first line stamped
+/// after the window may be the one that describes it; and a meter's
+/// reading is about the interval before its beat, so what a stream was
+/// doing as the window closed is the next beat's to say. On the way it
 /// passes the `clock_wait` the daemon writes just after its `daemon_start`,
 /// which says how long before both nothing was recorded -- which may be
 /// the moment asked about. Into the next day's file if that is where they
@@ -1244,7 +1244,6 @@ fn read_lines(
     let lead_in = window.from.checked_sub(JiffSpan::new().days(1))?.date();
     let mut lines = Vec::new();
     let mut unreadable = 0usize;
-    let mut beyond = false;
 
     'files: for path in day_files(host_root)? {
         let Some(date) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -1256,12 +1255,9 @@ fn read_lines(
         if date < lead_in {
             continue;
         }
-        // A file is named for the day its first line was written, so a line
-        // stamped past the window ends the reading only in a file that can
-        // follow the window. One from an earlier day can hold a line stamped
-        // later -- written under a clock that was wrong, and corrected while
-        // the file was still open -- and the window's own day comes after it.
-        let late = date >= window.to.date();
+        // The days after the window's are read only as far as their first
+        // heartbeat: every line in them is past the window.
+        let after = date > window.to.date();
 
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
@@ -1276,13 +1272,29 @@ fn read_lines(
                 continue;
             };
             let ts = instant.to_zoned(tz.clone());
-            beyond |= late && ts > window.to;
             let beat = record.kind == "heartbeat";
             lines.push((record, ts));
-            if beyond && beat {
+            if after && beat {
                 break 'files;
             }
         }
+    }
+    // Up to the window's days, every line is read, and only then is the
+    // reading cut: past the first heartbeat after the last line stamped
+    // inside the window. Not at the first heartbeat stamped past it, which
+    // need not come after the window at all. A clock set right while the
+    // daemon was down leaves the lines it wrote earlier stamped later than
+    // those that follow them, in an earlier day's file or in the same one,
+    // and everything the window holds can come after such a line.
+    let from = lines
+        .iter()
+        .rposition(|(_, ts)| *ts <= window.to)
+        .map_or(0, |last| last + 1);
+    if let Some(end) = lines[from..]
+        .iter()
+        .position(|(record, _)| record.kind == "heartbeat")
+    {
+        lines.truncate(from + end + 1);
     }
     Ok((lines, unreadable))
 }
@@ -3568,6 +3580,44 @@ mod tests {
         }
         drop(log);
         check();
+    }
+
+    /// A beat at 22:00, then a restart at 20:00 under a corrected clock, all
+    /// in one day's file. The 22:00 line is stamped past an instant asked
+    /// about at 20:00:20, but every line that answers it comes after.
+    #[test]
+    fn a_clock_correction_within_the_day_does_not_hide_later_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrong = clock(22, 0, 0);
+        let (mut log, _) = Log::resume(dir.path(), "h", &wrong).unwrap();
+        beating(&mut log, None, wrong.clone(), wrong);
+        drop(log);
+        let restart = clock(20, 0, 0);
+        let (mut log, _) = Log::resume(dir.path(), "h", &restart).unwrap();
+        log.append(
+            &Event::DaemonStart {
+                version: "test".into(),
+            },
+            &restart,
+        )
+        .unwrap();
+        log.append(
+            &Event::ClockWait {
+                read: "2026-10-20T20:00:00Z".into(),
+                last_record: "2026-10-20T22:00:00Z".into(),
+                waited_s: 0,
+                ended: crate::event::ClockWaitEnd::Synchronized,
+            },
+            &restart,
+        )
+        .unwrap();
+        beating(&mut log, Some("Track"), restart, clock(20, 1, 0));
+        drop(log);
+        assert!(crate::log::verify(&dir.path().join("h")).unwrap().ok());
+        let when = parse_when("2026-10-20T20:00:20", &now()).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], when, &Hearing::default()).unwrap();
+        assert_eq!(report.standing("h", &clock(20, 0, 20)), Standing::Running);
+        assert_eq!(report.at_start[0].1.playing().len(), 1);
     }
 
     /// A window too long to draw is refused, never drawn in part: the part
