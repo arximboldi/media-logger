@@ -503,13 +503,14 @@ beat's fingerprint, so a stream falling silent ends a run.
 - **Each reading is put back with its own stream.** A call in a browser tab
   can open two streams from one process under one title — the logs hold
   Meet and Teams calls that did — and one may sound while the other does
-  not. Each is logged with its PipeWire `object.serial`, which is
-  what its meter is keyed by, and a report pairs a beat's streams with the
-  next beat's by serial. Without one — or where a program swapped a stream
-  for an identical one partway through a run, which the run's line does not
-  show — streams that look alike are paired off one to one in order. The
-  serial is not part of the fingerprint: a stream reopened as it was has not
-  changed what was playing.
+  not. Each is logged with its PipeWire `object.serial`, which is what its
+  meter is keyed by, and a report pairs a beat's streams with the next
+  beat's by serial. Lines written before serials were logged have none, and
+  there streams that look alike are paired off one to one in order. The
+  serial is part of the fingerprint, so a stream reopened as it was ends a
+  run: a run's line is rewritten with its latest beat, and a run that went
+  on across the reopening would hand the old stream's beats to the new
+  serial, leaving the beat before the run with nothing to pair with.
 - **Believed only against the graph as it is.** When `pw-dump` fails, the
   last sink and streams are kept but not the last word on what feeds each
   meter, so no reading is believed that beat.

@@ -420,12 +420,16 @@ pub fn fingerprint(players: &[PlayerState], streams: &[Stream], sink: &Option<Si
     // and a stream's own volume moving would break a run of beats that are
     // otherwise saying the same thing. Whether it sounded is state, though:
     // a run of beats stands for every one of them, so a stream falling
-    // silent has to end one.
+    // silent has to end one. And which stream it is: a run's line is
+    // rewritten with its latest beat, so a stream reopened partway would
+    // take its predecessor's samples under its own serial, and a reading
+    // paired by serial would no longer find the stream it was about.
     let heard: Vec<_> = streams
         .iter()
         .map(|s| {
             serde_json::json!({
                 "app": s.app, "pid": s.pid, "media": s.media, "sounding": s.sounding,
+                "serial": s.serial,
             })
         })
         .collect();
@@ -1166,8 +1170,7 @@ fn beats_ahead(
 /// next beat's, for the same stream.
 ///
 /// The same stream is the one with the same serial. Where the log has none
-/// to go by -- lines written before it kept them, or a run whose program
-/// swapped a stream for an identical one partway -- it is the one that
+/// to go by -- lines written before it kept them -- it is the one that
 /// looks the same: program, process and title, taken in order, so that two
 /// alike are paired off one to one and neither borrows the other's reading.
 ///
@@ -3516,6 +3519,55 @@ mod tests {
         let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
         assert!(report.at_start[0].1.playing().is_empty());
         assert_eq!(report.unmeasured, [("Mixxx".to_owned(), 0)]);
+    }
+
+    /// Mixxx's stream is reopened at 20:01 as it was, under a new serial,
+    /// after a beat whose meter failed. Had the two beats made one run, its
+    /// line -- rewritten with the latest -- would carry only the new serial,
+    /// the beat at 20:00:20 would find nothing to pair with, and its own
+    /// reading would fill the unmeasured interval after it. What a report
+    /// says about 20:00:30 must not change because of what happened later.
+    #[test]
+    fn reopening_a_stream_does_not_change_an_earlier_failed_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::resume(dir.path(), "h", &clock(20, 0, 0)).unwrap();
+        let check = || {
+            let when = parse_when("2026-10-20T20:00:30", &now()).unwrap();
+            let report = build(dir.path(), &["h".to_owned()], when, &Hearing::default()).unwrap();
+            assert!(report.at_start[0].1.playing().is_empty());
+            assert_eq!(report.unmeasured, [("Mixxx".to_owned(), 0)]);
+        };
+        for (at, serial, sounding) in [
+            (clock(20, 0, 0), 9, None),
+            (clock(20, 0, 20), 9, Some(true)),
+            (clock(20, 0, 40), 9, None), // graph sample failed
+            (clock(20, 1, 0), 10, None), // first beat of the replacement
+        ] {
+            let streams = vec![crate::event::Stream {
+                app: "Mixxx".into(),
+                binary: Some("mixxx".into()),
+                pid: Some(7),
+                media: None,
+                volume: None,
+                sounding,
+                serial: Some(serial),
+            }];
+            let state = fingerprint(&[], &streams, &None);
+            log.beat(
+                Vec::new(),
+                streams,
+                None,
+                state,
+                std::time::Duration::from_secs(20),
+                &at,
+            )
+            .unwrap();
+            if at == clock(20, 0, 40) {
+                check();
+            }
+        }
+        drop(log);
+        check();
     }
 
     /// A window too long to draw is refused, never drawn in part: the part

@@ -224,8 +224,9 @@ pub struct Stream {
     /// one may sound while the other does not; a reading belongs to one of
     /// them, and only this says which.
     ///
-    /// Not part of a run's identity: a program that closes a stream and
-    /// opens an identical one has not changed what was playing.
+    /// Part of a run's identity, so a stream reopened as it was ends a
+    /// run: a run's line is rewritten with its latest beat, and would
+    /// otherwise give the old stream's beats the new one's serial.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub serial: Option<u64>,
 }
