@@ -1789,6 +1789,16 @@ pub fn days(report: &Report, quiet: &crate::quiet::QuietHours) -> Result<Vec<Day
     let tz = report.window.from.time_zone().clone();
     let mut out = Vec::new();
 
+    // Each level sample under the day it was taken, once, rather than every
+    // sample looked at again for every day: over months that was most of
+    // the time a report took.
+    let mut levels_on: std::collections::HashMap<Date, Vec<&(String, Zoned, f64)>> =
+        std::collections::HashMap::new();
+    for level in &report.levels {
+        let date = level.1.timestamp().to_zoned(tz.clone()).date();
+        levels_on.entry(date).or_default().push(level);
+    }
+
     for date in dates(&report.window) {
         let start = date.to_zoned(tz.clone())?;
         let end = start.checked_add(JiffSpan::new().days(1))?;
@@ -1797,14 +1807,14 @@ pub fn days(report: &Report, quiet: &crate::quiet::QuietHours) -> Result<Vec<Day
         // machine: pooling two machines' samples into one series lets each
         // fill the other's silences and manufactures a stretch neither of
         // them played, which is the same bridging a gap commits.
+        let day_levels = levels_on.get(&date).map(Vec::as_slice).unwrap_or_default();
         let sustained = report
             .coverage
             .iter()
             .filter_map(|c| {
-                let mut levels: Vec<(i64, f64)> = report
-                    .levels
+                let mut levels: Vec<(i64, f64)> = day_levels
                     .iter()
-                    .filter(|(h, ts, _)| *h == c.host && *ts >= start && *ts < end)
+                    .filter(|(h, _, _)| *h == c.host)
                     .map(|(_, ts, v)| (ts.timestamp().as_millisecond(), *v))
                     .collect();
                 levels.sort_by_key(|(at, _)| *at);
@@ -1813,10 +1823,8 @@ pub fn days(report: &Report, quiet: &crate::quiet::QuietHours) -> Result<Vec<Day
             .fold(None, |acc: Option<f64>, v| {
                 Some(acc.map_or(v, |a: f64| a.max(v)))
             });
-        let mut levels: Vec<(i64, f64)> = report
-            .levels
+        let mut levels: Vec<(i64, f64)> = day_levels
             .iter()
-            .filter(|(_, ts, _)| *ts >= start && *ts < end)
             .map(|(_, ts, v)| {
                 (
                     (ts - &start).total(jiff::Unit::Second).unwrap_or(0.0) as i64,
@@ -1827,7 +1835,13 @@ pub fn days(report: &Report, quiet: &crate::quiet::QuietHours) -> Result<Vec<Day
         levels.sort_by_key(|(at, _)| *at);
 
         let (mut playing, mut quiet_secs) = (0i64, 0i64);
-        for span in &report.spans {
+        // Only the spans that touch the day: the rest add nothing, and
+        // asking each of them would work out the day's quiet hours again.
+        for span in report
+            .spans
+            .iter()
+            .filter(|s| s.end > start && s.start < end)
+        {
             let (played, hushed) = span.on(date, &tz, quiet);
             playing += played;
             quiet_secs += hushed;
