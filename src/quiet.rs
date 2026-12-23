@@ -65,14 +65,18 @@ impl QuietHours {
                 if rule.days.as_ref().is_some_and(|d| !d.contains(&weekday)) {
                     continue;
                 }
-                let start = day.to_zoned(tz.clone())?.with().time(rule.start).build()?;
-                let mut end = day.to_zoned(tz.clone())?.with().time(rule.end).build()?;
-                if rule.end <= rule.start {
-                    end = end.checked_add(Span::new().days(1))?;
-                }
+                // Each end on the clock of its own date: a time on a day a
+                // clock change cut short is still that time, not that many
+                // hours after the day began.
+                let start = day.to_datetime(rule.start).to_zoned(tz.clone())?;
+                let end_day = if rule.end <= rule.start {
+                    day.tomorrow()?
+                } else {
+                    day
+                };
+                let end = end_day.to_datetime(rule.end).to_zoned(tz.clone())?;
                 // Keep only what actually touches the requested day.
-                let day_start = date.to_zoned(tz.clone())?;
-                let day_end = day_start.checked_add(Span::new().days(1))?;
+                let (day_start, day_end) = crate::query::day_bounds(date, tz)?;
                 if end > day_start && start < day_end {
                     out.push((start.max(day_start), end.min(day_end)));
                 }

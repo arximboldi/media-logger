@@ -178,10 +178,7 @@ impl Span {
                 0
             }
         };
-        let Ok(opens) = date.to_zoned(tz.clone()) else {
-            return (0, 0);
-        };
-        let Ok(closes) = opens.checked_add(JiffSpan::new().days(1)) else {
+        let Ok((opens, closes)) = day_bounds(date, tz) else {
             return (0, 0);
         };
         let hushed = quiet
@@ -276,15 +273,36 @@ impl Report {
     }
 }
 
+/// When a date begins and ends on the clock in `tz`: its first moment, and
+/// the next date's.
+///
+/// The end is the next date's own first moment, not a day after this one's.
+/// A clock change can skip midnight -- Santiago's goes from 00:00 straight
+/// to 01:00 -- and that day then begins at 01:00; a day after that is 01:00
+/// on the next, an hour into it, and that hour was counted on both days.
+pub fn day_bounds(date: Date, tz: &TimeZone) -> Result<(Zoned, Zoned)> {
+    Ok((
+        date.to_zoned(tz.clone())?,
+        date.tomorrow()?.to_zoned(tz.clone())?,
+    ))
+}
+
+/// The first moment of the month after the one `first` opens, in `tz`.
+fn month_after(first: Date, tz: &TimeZone) -> Result<Zoned> {
+    Ok(first
+        .checked_add(JiffSpan::new().months(1))?
+        .to_zoned(tz.clone())?)
+}
+
 /// Parses `<when>`: an instant, a day, a range, or a shorthand.
 pub fn parse_when(spec: &str, now: &Zoned) -> Result<Window> {
     let tz = now.time_zone().clone();
     let spec = spec.trim();
 
     let day_window = |d: Date, label: String| -> Result<Window> {
-        let from = d.to_zoned(tz.clone())?;
+        let (from, to) = day_bounds(d, &tz)?;
         Ok(Window {
-            to: from.checked_add(JiffSpan::new().days(1))?,
+            to,
             from,
             instant: false,
             label,
@@ -299,14 +317,12 @@ pub fn parse_when(spec: &str, now: &Zoned) -> Result<Window> {
         }
         // The window complaints are actually about.
         "last-night" | "lastnight" => {
-            let start = now
-                .date()
-                .yesterday()?
-                .to_zoned(tz.clone())?
-                .checked_add(JiffSpan::new().hours(22))?;
+            // On the clock, both ends: a night the clocks change in is an
+            // hour shorter or longer, and still ends at six.
+            let today = now.date();
             return Ok(Window {
-                to: start.checked_add(JiffSpan::new().hours(8))?,
-                from: start,
+                from: today.yesterday()?.at(22, 0, 0, 0).to_zoned(tz.clone())?,
+                to: today.at(6, 0, 0, 0).to_zoned(tz.clone())?,
                 instant: false,
                 label: "last night (22:00–06:00)".to_owned(),
             });
@@ -319,10 +335,10 @@ pub fn parse_when(spec: &str, now: &Zoned) -> Result<Window> {
         let tail = b.trim();
         let end = parse_point(tail, &tz)?;
         // A bare day or month at the end means the whole of it.
-        let to = if month_start(tail).is_some() {
-            end.checked_add(JiffSpan::new().months(1))?
+        let to = if let Some(first) = month_start(tail) {
+            month_after(first, &tz)?
         } else if tail.len() == 10 {
-            end.checked_add(JiffSpan::new().days(1))?
+            day_bounds(end.date(), &tz)?.1
         } else {
             end
         };
@@ -341,7 +357,7 @@ pub fn parse_when(spec: &str, now: &Zoned) -> Result<Window> {
     if let Some(first) = month_start(spec) {
         let from = first.to_zoned(tz.clone())?;
         return Ok(Window {
-            to: from.checked_add(JiffSpan::new().months(1))?,
+            to: month_after(first, &tz)?,
             label: first.strftime("%B %Y").to_string(),
             from,
             instant: false,
@@ -1800,8 +1816,7 @@ pub fn days(report: &Report, quiet: &crate::quiet::QuietHours) -> Result<Vec<Day
     }
 
     for date in dates(&report.window) {
-        let start = date.to_zoned(tz.clone())?;
-        let end = start.checked_add(JiffSpan::new().days(1))?;
+        let (start, end) = day_bounds(date, &tz)?;
 
         // Per host, then the loudest of them. A level is held by a
         // machine: pooling two machines' samples into one series lets each
@@ -2708,6 +2723,72 @@ mod tests {
     fn day_report(dir: &tempfile::TempDir) -> Report {
         let window = parse_when("2026-10-20", &now()).unwrap();
         build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap()
+    }
+
+    /// Windows are bounded on the clock. The day whose midnight Santiago
+    /// skips ends where the next begins, not an hour into it; and "last
+    /// night" is still 22:00 to 06:00, not 22 hours after a day that began
+    /// at 01:00.
+    #[test]
+    fn a_window_ends_on_the_clock_across_a_skipped_midnight() {
+        use jiff::civil::date;
+        let tz = TimeZone::get("America/Santiago").unwrap();
+        let now = date(2026, 9, 7).at(12, 0, 0, 0).to_zoned(tz).unwrap();
+        let day = parse_when("2026-09-06", &now).unwrap();
+        assert_eq!(day.from.datetime(), date(2026, 9, 6).at(1, 0, 0, 0));
+        assert_eq!(day.to.datetime(), date(2026, 9, 7).at(0, 0, 0, 0));
+        let range = parse_when("2026-09-01..2026-09-06", &now).unwrap();
+        assert_eq!(range.to, day.to);
+        let night = parse_when("last-night", &now).unwrap();
+        assert_eq!(night.from.datetime(), date(2026, 9, 6).at(22, 0, 0, 0));
+        assert_eq!(night.to.datetime(), date(2026, 9, 7).at(6, 0, 0, 0));
+    }
+
+    /// Six minutes just after midnight on September 7, the day after the
+    /// one Santiago skipped midnight on, belong to the 7th alone.
+    #[test]
+    fn playback_and_levels_use_the_same_day_after_a_midnight_clock_change() {
+        let tz = TimeZone::get("America/Santiago").unwrap();
+        // Midnight was skipped on September 6. This track is entirely on September 7.
+        let start = jiff::civil::date(2026, 9, 7)
+            .at(0, 10, 0, 0)
+            .to_zoned(tz)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::resume(dir.path(), "h", &start).unwrap();
+        let sink = Some(Sink {
+            name: "test".into(),
+            description: None,
+            device_api: None,
+            channel_volumes: vec![0.75],
+            route_volumes: None,
+            volume_scale: "linear".into(),
+            mute: false,
+            bluetooth: None,
+        });
+        let players = vec![playing("Track")];
+        let state = fingerprint(&players, &[], &sink);
+        for n in 0..=18 {
+            let at = start.checked_add(JiffSpan::new().seconds(n * 20)).unwrap();
+            log.beat(
+                players.clone(),
+                vec![],
+                sink.clone(),
+                state.clone(),
+                std::time::Duration::from_secs(20),
+                &at,
+            )
+            .unwrap();
+        }
+        drop(log);
+        let window = parse_when("2026-09-06..2026-09-07", &start).unwrap();
+        let report = build(dir.path(), &["h".to_owned()], window, &Hearing::default()).unwrap();
+        let quiet = crate::quiet::QuietHours::parse(&["22:00-06:00".into()]).unwrap();
+        let summaries = days(&report, &quiet).unwrap();
+        let stats = |d: &DaySummary| (d.playing_secs, d.quiet_secs, d.peak, d.sustained);
+        assert_eq!(stats(&summaries[1]), (360, 360, Some(0.75), Some(0.75)));
+        assert_eq!(stats(&summaries[0]), (0, 0, None, None));
+        assert_eq!(summaries[0].window_secs, 23 * 3600);
     }
 
     #[test]

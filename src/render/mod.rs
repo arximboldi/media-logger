@@ -8,7 +8,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use jiff::civil::Date;
-use jiff::{Span as JiffSpan, Zoned};
+use jiff::Zoned;
 
 use crate::query::{Integrity, Recorded, Report, Span};
 use crate::quiet::QuietHours;

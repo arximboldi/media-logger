@@ -194,10 +194,7 @@ pub(super) fn timeline(report: &Report, quiet: &QuietHours, players: &[String]) 
     ));
 
     let pct = |z: &Zoned, day: Date| -> f64 {
-        let Ok(start) = day.to_zoned(tz.clone()) else {
-            return 0.0;
-        };
-        let Ok(end) = start.checked_add(JiffSpan::new().days(1)) else {
+        let Ok((start, end)) = crate::query::day_bounds(day, &tz) else {
             return 0.0;
         };
         let span = secs_between(&start, &end).max(1) as f64;
@@ -220,8 +217,7 @@ pub(super) fn timeline(report: &Report, quiet: &QuietHours, players: &[String]) 
     // full date — which did not fit the gutter and wrapped.
     let mut month: Option<(i16, i8)> = None;
     for day in days_in(report) {
-        let opens = day.to_zoned(tz.clone())?;
-        let closes = opens.checked_add(JiffSpan::new().days(1))?;
+        let (opens, closes) = crate::query::day_bounds(day, &tz)?;
         let busy = |h: Option<&str>| {
             report
                 .spans
@@ -306,8 +302,7 @@ pub(super) fn timeline(report: &Report, quiet: &QuietHours, players: &[String]) 
                 ));
             }
 
-            let day_start = day.to_zoned(tz.clone())?;
-            let day_end = day_start.checked_add(JiffSpan::new().days(1))?;
+            let (day_start, day_end) = crate::query::day_bounds(day, &tz)?;
             // What counts as one mark is decided by the drawing, not the
             // clock: a bar is floored at FLOOR wide and clears APART of
             // track either side, so tracks a few minutes apart already
@@ -470,10 +465,7 @@ pub(super) fn timeline(report: &Report, quiet: &QuietHours, players: &[String]) 
 
 /// Did anything play on this date, on any host?
 pub(super) fn busy_on(report: &Report, date: jiff::civil::Date, tz: &jiff::tz::TimeZone) -> bool {
-    let Ok(opens) = date.to_zoned(tz.clone()) else {
-        return false;
-    };
-    let Ok(closes) = opens.checked_add(jiff::Span::new().days(1)) else {
+    let Ok((opens, closes)) = crate::query::day_bounds(date, tz) else {
         return false;
     };
     report
