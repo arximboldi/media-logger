@@ -26,7 +26,12 @@
 
           # The chain tests take the state-directory lock, which needs a HOME.
           # The sandbox has none; the daemon always does under systemd.
-          preCheck = "export HOME=$(mktemp -d)";
+          # Nor has it a time zone database, which the tests of clock changes
+          # in other zones need; the system the daemon runs on has one.
+          preCheck = ''
+            export HOME=$(mktemp -d)
+            export TZDIR="${pkgs.tzdata}/share/zoneinfo"
+          '';
 
           # The daemon shells out to pw-dump for sink and volume state, and
           # to openssl and curl for RFC 3161 timestamping. Without this it
